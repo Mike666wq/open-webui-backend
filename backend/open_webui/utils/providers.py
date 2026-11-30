@@ -30,7 +30,6 @@ from open_webui.models.provider_connections import (
     ProviderModel,
     new_provider_connection,
 )
-from open_webui.utils.apps import validate_app_url
 from open_webui.utils.provider_capabilities import (
     normalize_model,
     normalize_whitelist_model,
@@ -65,6 +64,7 @@ from open_webui.utils.provider_http import (
     ProviderTCPConnector,
     allowed_ip_networks,
     provider_request_json,
+    validate_provider_url,
 )
 from open_webui.utils.provider_registry import PURPOSE_CHAT, default_base_urls, public_templates
 from sqlalchemy import select
@@ -590,19 +590,9 @@ def provider_base_url(connection: ProviderConnection) -> str:
     if not value and connection.provider_id == 'chatgpt':
         return ''
     try:
-        parsed = urlsplit(value)
-        if (
-            parsed.scheme not in ('http', 'https')
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError()
-        validate_app_url(value)
-    except Exception:
-        raise HTTPException(400, 'Provider URL must be a valid HTTPS endpoint') from None
+        validate_provider_url(value)
+    except ValueError:
+        raise HTTPException(400, 'Provider URL must be a valid HTTP(S) endpoint') from None
     return value.rstrip('/')
 
 
@@ -1469,7 +1459,7 @@ def _blocked_address_error(exc: ProviderAddressBlocked, *, stage: str = STAGE_IN
 async def _post_provider_request(connection, target_url: str, body, headers, *, on_request_started=None) -> tuple:
     """Open a provider session and post the request, mapping transport failures."""
     import asyncio
-    allow_private = validate_app_url(target_url)
+    allow_private = validate_provider_url(target_url)
     session = aiohttp.ClientSession(
         connector=ProviderTCPConnector(allow_private=allow_private, allowed_networks=allowed_ip_networks()),
         timeout=aiohttp.ClientTimeout(total=None, connect=20, sock_read=300),
@@ -1788,7 +1778,7 @@ async def media_http_session(connection: ProviderConnection | None = None, *, ta
 
         yield await get_session()
         return
-    allow_private = validate_app_url(target_url or provider_base_url(connection))
+    allow_private = validate_provider_url(target_url or provider_base_url(connection))
     async with aiohttp.ClientSession(
         connector=ProviderTCPConnector(
             allow_private=allow_private, allowed_networks=allowed_ip_networks()

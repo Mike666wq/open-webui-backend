@@ -26,7 +26,6 @@ from urllib.parse import urlsplit
 import aiohttp
 from fastapi import HTTPException
 from open_webui.utils import provider_minimax
-from open_webui.utils.apps import validate_app_url
 from open_webui.utils.provider_capabilities import (
     ADAPTERS,
     ADAPTER_PATHS,
@@ -35,6 +34,7 @@ from open_webui.utils.provider_capabilities import (
 from open_webui.utils.provider_errors import (
     STAGE_INFERENCE,
 )
+from open_webui.utils.provider_http import validate_provider_url
 
 PURPOSE_TRANSCRIPTION = 'transcription'
 PURPOSE_SPEECH = 'speech'
@@ -87,8 +87,8 @@ def validate_final_url(url: str) -> str:
     ):
         raise HTTPException(400, '服务地址必须是有效的 HTTP(S) 地址，且不能包含凭据、查询参数或片段')
     try:
-        validate_app_url(value)
-    except Exception:
+        validate_provider_url(value)
+    except ValueError:
         raise HTTPException(400, '服务地址必须是有效的 HTTP(S) 地址') from None
     return value
 

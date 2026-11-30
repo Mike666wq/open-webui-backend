@@ -7,12 +7,15 @@ replaced it.
 """
 
 import ipaddress
+import socket
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
+from aiohttp import web
 from aiohttp.client_reqrep import ConnectionKey
+from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
 from open_webui.utils import chatgpt_auth, provider_errors, provider_http, providers
 
@@ -108,6 +111,64 @@ class ProviderHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [str(network) for network in networks], ['198.18.0.0/15', '10.0.0.0/8']
         )
+
+    def test_provider_url_formats_and_exact_origin(self):
+        with patch.dict('os.environ', {'APP_ALLOWED_PRIVATE_ORIGINS': 'http://127.0.0.1:8080'}):
+            for url in (
+                'http://api.example.com/v1',
+                'https://api.example.com/v1',
+                'http://127.0.0.1:8081/v1',
+                'https://127.0.0.1:8080/v1',
+            ):
+                with self.subTest(url=url):
+                    self.assertFalse(provider_http.validate_provider_url(url))
+            self.assertTrue(provider_http.validate_provider_url('http://127.0.0.1:8080/v1'))
+            for url in (
+                'ftp://api.example.com/v1',
+                'http:///v1',
+                'http://api.example.com:invalid/v1',
+                'http://user@api.example.com/v1',
+                'http://api.example.com/v1?q=1',
+                'http://api.example.com/v1#fragment',
+                'http://api.example.com/\\v1',
+                'http://api.example.com/\tv1',
+            ):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    provider_http.validate_provider_url(url)
+
+    async def test_provider_http_loopback_requires_an_address_exception(self):
+        async def reply(request):
+            return web.json_response({'ok': True})
+
+        app = web.Application()
+        app.router.add_get('/v1/models', reply)
+        async with TestServer(app, host='127.0.0.1') as server:
+            url = str(server.make_url('/v1/models'))
+            with patch.dict('os.environ', {'APP_ALLOWED_PRIVATE_ORIGINS': '', provider_http.ALLOWED_RANGES_ENV: ''}):
+                with self.assertRaises(provider_errors.ProviderRequestError) as ctx:
+                    await provider_http.provider_request_json(url)
+                self.assertEqual(ctx.exception.reason, provider_errors.REASON_ADDRESS_BLOCKED)
+
+                with patch.dict('os.environ', {provider_http.ALLOWED_RANGES_ENV: '127.0.0.1/32'}):
+                    self.assertEqual(await provider_http.provider_request_json(url), {'ok': True})
+                    async with providers.media_http_session(object(), target_url=url) as session:
+                        async with session.get(url, allow_redirects=False) as response:
+                            self.assertEqual(await response.json(), {'ok': True})
+
+                origin = str(server.make_url('/')).rstrip('/')
+                with patch.dict('os.environ', {'APP_ALLOWED_PRIVATE_ORIGINS': origin}):
+                    self.assertEqual(await provider_http.provider_request_json(url), {'ok': True})
+
+    async def test_connection_checks_socket_policy_before_dialing(self):
+        connector = provider_http.ProviderTCPConnector()
+        self.addAsyncCleanup(connector.close)
+        req = SimpleNamespace(url=SimpleNamespace(raw_host='127.0.0.1'))
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 80))]
+        with patch.object(aiohttp.TCPConnector, '_wrap_create_connection', new_callable=AsyncMock) as dial:
+            with self.assertRaises(provider_http.ProviderAddressBlocked) as ctx:
+                await connector._wrap_create_connection(addr_infos=addresses, req=req)
+        self.assertEqual(ctx.exception.addresses, ['127.0.0.1'])
+        dial.assert_not_awaited()
 
     async def test_connector_blocks_non_public_address(self):
         connector = provider_http.ProviderTCPConnector()
