@@ -1,0 +1,35 @@
+[Unit]
+Description=Macmini ASR gateway controller
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+# Docker can be up before it restores the bridge address.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/macmini-asr/controller.env
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/macmini-asr/controller.py
+Restart=on-failure
+RestartSec=3s
+RestartPreventExitStatus=78
+TimeoutStopSec=5s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+DynamicUser=yes
+SupplementaryGroups=docker
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
