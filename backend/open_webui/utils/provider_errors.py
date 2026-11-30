@@ -39,8 +39,9 @@ RETRYABLE_CATEGORIES = (CONNECTION, PROVIDER_NETWORK, UPSTREAM)
 STAGE_CATALOG = 'catalog'
 STAGE_OAUTH_REFRESH = 'oauth_refresh'
 STAGE_INFERENCE = 'inference'
+STAGE_REACHABILITY = 'reachability'
 
-STAGES = (STAGE_CATALOG, STAGE_OAUTH_REFRESH, STAGE_INFERENCE)
+STAGES = (STAGE_CATALOG, STAGE_OAUTH_REFRESH, STAGE_INFERENCE, STAGE_REACHABILITY)
 
 REASON_INVALID_CREDENTIALS = 'invalid_credentials'
 REASON_TOKEN_EXPIRED = 'token_expired'
@@ -48,12 +49,17 @@ REASON_INSUFFICIENT_PERMISSIONS = 'insufficient_permissions'
 REASON_RATE_LIMITED = 'rate_limited'
 REASON_QUOTA_EXHAUSTED = 'quota_exhausted'
 REASON_ADDRESS_BLOCKED = 'address_blocked'
+REASON_CONNECTION_REFUSED = 'connection_refused'
 REASON_DNS_FAILURE = 'dns_failure'
 REASON_TLS_FAILURE = 'tls_failure'
 REASON_TIMEOUT = 'timeout'
 REASON_UPSTREAM_FAILURE = 'upstream_failure'
 REASON_INVALID_PARAMETERS = 'invalid_parameters'
 REASON_CONTENT_REJECTED = 'content_rejected'
+REASON_INVALID_RESPONSE = 'invalid_response'
+REASON_CATALOG_UNSUPPORTED = 'catalog_unsupported'
+REASON_CATALOG_MALFORMED = 'catalog_malformed'
+REASON_CATALOG_EMPTY = 'catalog_empty'
 REASON_UNKNOWN = 'unknown'
 
 REASONS = (
@@ -63,12 +69,17 @@ REASONS = (
     REASON_RATE_LIMITED,
     REASON_QUOTA_EXHAUSTED,
     REASON_ADDRESS_BLOCKED,
+    REASON_CONNECTION_REFUSED,
     REASON_DNS_FAILURE,
     REASON_TLS_FAILURE,
     REASON_TIMEOUT,
     REASON_UPSTREAM_FAILURE,
     REASON_INVALID_PARAMETERS,
     REASON_CONTENT_REJECTED,
+    REASON_INVALID_RESPONSE,
+    REASON_CATALOG_UNSUPPORTED,
+    REASON_CATALOG_MALFORMED,
+    REASON_CATALOG_EMPTY,
     REASON_UNKNOWN,
 )
 
@@ -126,6 +137,9 @@ _REASON_HINTS = {
     REASON_ADDRESS_BLOCKED: '连接被服务器的安全策略拦截，请检查地址解析结果与代理配置。',
     REASON_INVALID_PARAMETERS: '厂商拒绝了这次请求的参数，请检查模型、尺寸与内容是否符合该服务的要求。',
     REASON_CONTENT_REJECTED: '厂商拒绝了这次请求的内容，请检查输入文本或图片。',
+    REASON_CATALOG_UNSUPPORTED: '厂商地址不提供此模型列表接口，请检查 API 根地址，或手动填写模型 ID。',
+    REASON_CATALOG_MALFORMED: '厂商返回的模型列表格式不符合预期，请检查 API 根地址，或手动填写模型 ID。',
+    REASON_CATALOG_EMPTY: '厂商未返回任何可用模型，请检查账号的模型权限，或手动填写模型 ID。',
 }
 
 
@@ -151,7 +165,7 @@ class ProviderRequestError(Exception):
         self.http_status = http_status if http_status is not None else status
         self.upstream_status = upstream_status
         self.detail = detail or _DEFAULT_HINTS[self.category]
-        self.hint = hint or _DEFAULT_HINTS[self.category]
+        self.hint = hint or _REASON_HINTS.get(reason) or _DEFAULT_HINTS[self.category]
         self.retryable = (
             retryable if retryable is not None else self.category in RETRYABLE_CATEGORIES
         )
@@ -314,6 +328,7 @@ def error_from_exception(exc) -> dict:
         http_status=http_status,
         upstream_status=upstream_status,
         hint=hint,
+        retryable=getattr(exc, 'provider_retryable', getattr(exc, 'retryable', None)),
         stage=stage,
         reason=reason,
         suggested_action=suggested_action,

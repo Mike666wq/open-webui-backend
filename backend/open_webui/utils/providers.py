@@ -39,6 +39,7 @@ from open_webui.utils.provider_capabilities import (
 from open_webui.utils.provider_errors import (
     ACTION_CHECK_PERMISSIONS,
     ACTION_CHECK_SERVER_NETWORK,
+    ACTION_INSPECT_CONNECTION,
     ACTION_RECONNECT,
     ACTION_REPLACE_KEY,
     ACTION_RETRY_LATER,
@@ -47,8 +48,12 @@ from open_webui.utils.provider_errors import (
     PROVIDER_NETWORK,
     RATE_LIMIT,
     REASON_ADDRESS_BLOCKED,
+    REASON_CATALOG_EMPTY,
+    REASON_CATALOG_MALFORMED,
+    REASON_CATALOG_UNSUPPORTED,
     REASON_INSUFFICIENT_PERMISSIONS,
     REASON_INVALID_CREDENTIALS,
+    REASON_INVALID_RESPONSE,
     REASON_QUOTA_EXHAUSTED,
     REASON_RATE_LIMITED,
     REASON_UNKNOWN,
@@ -783,6 +788,7 @@ def _provider_http_error(exc, *, stage: str | None = None) -> HTTPException:
     error.provider_hint = exc.hint
     error.provider_reason = exc.reason
     error.provider_suggested_action = exc.suggested_action
+    error.provider_retryable = exc.retryable
     error.provider_stage = stage or exc.stage
     return error
 
@@ -801,94 +807,108 @@ def _recovery_action(connection, error: HTTPException) -> None:
         error.provider_suggested_action = ACTION_RECONNECT
 
 
+def _catalog_http_error(reason: str, *, upstream_status: int | None = None) -> HTTPException:
+    return _provider_http_error(
+        ProviderRequestError(
+            UPSTREAM,
+            502,
+            upstream_status=upstream_status,
+            detail='Provider model catalog is unavailable',
+            retryable=False,
+            stage=STAGE_CATALOG,
+            reason=reason,
+            suggested_action=ACTION_INSPECT_CONNECTION,
+        )
+    )
+
+
+def _catalog_records(payload, key: str) -> list:
+    records = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise _catalog_http_error(REASON_CATALOG_MALFORMED)
+    return records
+
+
 async def _request_json(connection: ProviderConnection, user, url: str, *, method='GET', body=None, params=None):
     token = await _authorization(connection, user)
     headers = provider_request_headers(connection, token)
     try:
         return await provider_request_json(url, headers=headers, method=method, body=body, params=params)
     except ProviderRequestError as exc:
+        if exc.upstream_status in (404, 405):
+            raise _catalog_http_error(REASON_CATALOG_UNSUPPORTED, upstream_status=exc.upstream_status) from None
+        if exc.reason == REASON_INVALID_RESPONSE:
+            raise _catalog_http_error(REASON_CATALOG_MALFORMED) from None
         error = _provider_http_error(exc, stage=STAGE_CATALOG)
         _recovery_action(connection, error)
         raise error from None
 
 
-async def discover_connection_models(connection: ProviderConnection, user) -> list[dict]:
-    discovery_error = None
+async def _remote_catalog_records(connection: ProviderConnection, user) -> list:
     if connection.provider_id == 'chatgpt':
         try:
             from open_webui.utils.chatgpt_auth import discover_chatgpt_models
 
-            records = await discover_chatgpt_models(connection, user)
+            return await discover_chatgpt_models(connection, user)
         except HTTPException:
             raise
         except Exception:
-            raise HTTPException(502, 'Could not discover ChatGPT models') from None
-    elif provider_family(connection) == 'siliconflow':
+            raise provider_http_error(502, stage=STAGE_CATALOG) from None
+    if provider_family(connection) == 'siliconflow':
         base = provider_base_url(connection)
         payload = await _request_json(connection, user, f'{base}/models')
+        records = _catalog_records(payload, 'data')
         records_by_id = {
-            r['id']: dict(r, uses={}) for r in payload.get('data', []) if isinstance(r, dict) and r.get('id')
+            r['id']: dict(r, uses={})
+            for r in records
+            if isinstance(r, dict) and isinstance(r.get('id'), str) and r['id'].strip()
         }
+        if records and not records_by_id:
+            raise _catalog_http_error(REASON_CATALOG_MALFORMED)
         for sub_type, use, adapter in (
             ('chat', 'chat', 'openai-chat'),
             ('speech-to-text', 'transcription', 'openai-transcription'),
             ('text-to-image', 'image', 'siliconflow-image'),
         ):
             typed = await _request_json(connection, user, f'{base}/models', params={'sub_type': sub_type})
-            for record in typed.get('data', []):
-                if isinstance(record, dict) and record.get('id'):
+            for record in _catalog_records(typed, 'data'):
+                if isinstance(record, dict) and isinstance(record.get('id'), str) and record['id'].strip():
                     item = records_by_id.setdefault(record['id'], dict(record, uses={}))
                     item['uses'][use] = adapter
-        records = list(records_by_id.values())
-    elif connection.provider_id == 'bailian':
+        return list(records_by_id.values())
+    if connection.provider_id == 'bailian':
         models_url = _bailian_models_url(connection)
         records = []
-        page = 1
-        total = None
-        try:
-            while page <= 10:
-                payload = await _request_json(
-                    connection, user, models_url, params={'capabilities': 'TG', 'page_no': page, 'page_size': 100}
-                )
-                output = payload.get('output', {}) if isinstance(payload, dict) else {}
-                current = output.get('models', []) if isinstance(output, dict) else []
-                records.extend(current if isinstance(current, list) else [])
-                total = output.get('total') if isinstance(output, dict) else None
-                if not current or (isinstance(total, int) and len(records) >= total):
-                    break
-                page += 1
-        except HTTPException as exc:
-            if (
-                exc.status_code in (401, 403, 429)
-                or exc.detail == 'Provider returned an invalid model catalog'
-                or not (connection.config or {}).get('model_ids')
-            ):
-                raise
-            discovery_error = catalog_error(exc)
-            records = []
-    else:
-        base = provider_base_url(connection)
-        try:
-            payload = await _request_json(connection, user, f'{base}/models')
-            records = payload.get('data') if isinstance(payload, dict) else None
-            if not isinstance(records, list):
-                raise HTTPException(502, 'Provider returned an invalid model catalog')
-        except HTTPException as exc:
-            if (
-                exc.status_code in (401, 403, 429)
-                or exc.detail == 'Provider returned an invalid model catalog'
-                or not (connection.config or {}).get('model_ids')
-            ):
-                raise
-            discovery_error = catalog_error(exc)
-            records = []
-    models = []
+        for page in range(1, 11):
+            payload = await _request_json(
+                connection, user, models_url, params={'capabilities': 'TG', 'page_no': page, 'page_size': 100}
+            )
+            output = payload.get('output') if isinstance(payload, dict) else None
+            current = _catalog_records(output, 'models')
+            records.extend(current)
+            total = output.get('total')
+            if not current or (isinstance(total, int) and len(records) >= total):
+                break
+        return records
+    payload = await _request_json(connection, user, f'{provider_base_url(connection)}/models')
+    return _catalog_records(payload, 'data')
+
+
+async def discover_connection_models(connection: ProviderConnection, user) -> list[dict]:
     selected = (connection.config or {}).get('model_ids') or []
-    for record in records or []:
-        upstream_id = (record.get('model') or record.get('id')) if isinstance(record, dict) else None
-        if isinstance(upstream_id, str) and upstream_id:
-            capabilities = record.get('capabilities') or []
-            features = record.get('features') or []
+    discovery_error = None
+    try:
+        records = await _remote_catalog_records(connection, user)
+        if not isinstance(records, list):
+            raise _catalog_http_error(REASON_CATALOG_MALFORMED)
+        if not records:
+            raise _catalog_http_error(REASON_CATALOG_EMPTY)
+        models = []
+        for record in records:
+            upstream_id = (record.get('model') or record.get('id')) if isinstance(record, dict) else None
+            if not isinstance(upstream_id, str) or not upstream_id.strip():
+                continue
+            uses = record.get('uses')
             models.append(
                 {
                     'id': stable_model_id(connection.id, upstream_id),
@@ -896,14 +916,20 @@ async def discover_connection_models(connection: ProviderConnection, user) -> li
                     'upstream_id': upstream_id,
                     'provider_id': connection.provider_id,
                     'connection_id': connection.id,
-                    'capabilities': capabilities,
-                    'uses': record.get('uses', {}),
-                    'features': features,
+                    'capabilities': record.get('capabilities') or [],
+                    'uses': uses if isinstance(uses, dict) else {},
+                    'features': record.get('features') or [],
                     'model_info': record.get('model_info') if isinstance(record.get('model_info'), dict) else {},
                 }
             )
-    # Explicit IDs allow providers without a compatible /models endpoint and are
-    # also useful when access is intentionally restricted to a selected subset.
+        if not models:
+            raise _catalog_http_error(REASON_CATALOG_MALFORMED)
+    except HTTPException as exc:
+        if connection.provider_id == 'chatgpt' or exc.status_code in (401, 402, 403, 429) or not selected:
+            raise
+        discovery_error = catalog_error(exc)
+        models = []
+    # Explicit IDs can extend or replace an upstream catalog.
     for upstream_id in selected:
         if isinstance(upstream_id, str) and upstream_id and not any(m['upstream_id'] == upstream_id for m in models):
             models.append(
@@ -920,31 +946,13 @@ async def discover_connection_models(connection: ProviderConnection, user) -> li
 
 async def verify_provider_connection(connection: ProviderConnection, user) -> bool:
     """Probe a provider catalog endpoint without treating manual IDs as verified."""
-    if connection.provider_id == 'chatgpt':
-        await discover_connection_models(connection, user)
-        return True
-    if connection.provider_id == 'bailian':
-        # Bailian's OpenAI-compatible endpoint does not expose GET /models;
-        # use its paginated native text-model catalog instead.
-        try:
-            await _request_json(
-                connection,
-                user,
-                _bailian_models_url(connection),
-                params={'capabilities': 'TG', 'page_no': 1, 'page_size': 1},
-            )
-            return True
-        except HTTPException:
-            if (connection.config or {}).get('model_ids'):
-                return False
-            raise
     try:
-        await _request_json(connection, user, f'{provider_base_url(connection)}/models')
-        return True
+        models = await discover_connection_models(connection, user)
     except HTTPException:
         if (connection.config or {}).get('model_ids'):
             return False
         raise
+    return bool(models) and not any(model.get('catalog_error') for model in models)
 
 
 async def initialize_model_catalog(connection):

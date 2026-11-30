@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.provider_connections import (
@@ -27,11 +27,17 @@ from open_webui.utils.media_assignment import (
     revert_assignment,
 )
 from open_webui.utils.provider_errors import (
+    ACTION_INSPECT_CONNECTION,
+    CONNECTION,
+    REASON_INVALID_PARAMETERS,
+    STAGE_REACHABILITY,
     ProviderRequestError,
+    build_error,
+    error_from_exception,
     is_provider_error,
     provider_error_response,
 )
-from open_webui.utils.provider_http import validate_provider_url
+from open_webui.utils.provider_http import probe_provider_endpoint, validate_provider_url
 from open_webui.utils.provider_media import (
     MEDIA_PURPOSES,
     resolve_service,
@@ -61,7 +67,6 @@ from open_webui.utils.providers import (
     require_connection_access,
     resolved_services,
     seed_connection_models,
-    verify_provider_connection,
     visible_catalog_statuses,
     write_snapshot,
 )
@@ -303,13 +308,7 @@ async def list_connections(user=Depends(get_verified_user), db: AsyncSession = D
 
 @router.post('/connections/verify')
 async def verify_ephemeral_connection(form: ProviderConnectionCreate, user=Depends(get_verified_user)):
-    """Probe a connection without saving it.
-
-    The probe follows the services the user configured. A service whose
-    discovery is `preset` or `manual` never triggers a catalog call, so a
-    MiniMax media connection can be added and saved without a remote model
-    list. One failing service never hides the others.
-    """
+    """Check the model catalog or media endpoint reachability for an unsaved connection."""
     config = _validate_form(form, user)
     template = _template_for(form)
     connection = new_provider_connection(
@@ -327,16 +326,42 @@ async def verify_ephemeral_connection(form: ProviderConnectionCreate, user=Depen
         provider_template=template['id'],
     )
     await initialize_model_catalog(connection)
-    services = resolved_services(connection)
-    results: dict = {}
-    failures: list = []
-    models: list = []
-    verified = True
-    probeable = [
+    manual_purposes = {
         purpose
-        for purpose, entry in services.items()
-        if entry['supported'] and entry['enabled'] and entry['discovery'] == 'remote'
-    ]
+        for selection in form.model_selections or []
+        if selection.source in ('manual', 'preset')
+        for purpose in selection.uses
+    }
+    services = resolved_services(connection)
+    results, catalog_purposes, reachability_purposes = _draft_check_services(
+        services, manual_purposes, config.get('model_ids'),
+    )
+    response = {'ok': False, 'status': 'not_applicable', 'models': [], 'services': results}
+    if catalog_purposes:
+        if failure := await _check_draft_catalog(connection, user, catalog_purposes, response):
+            return failure
+
+    first_failure = None
+    for purpose, entry in reachability_purposes.items():
+        results[purpose] = result = await _check_draft_media_endpoint(purpose, entry)
+        if first_failure is None:
+            first_failure = result.get('error')
+
+    if first_failure:
+        response.update(
+            ok=False, status='failed', scope='reachability', error=first_failure, detail=first_failure['hint'],
+        )
+        return JSONResponse(status_code=first_failure['http_status'], content=response)
+    if reachability_purposes and not catalog_purposes:
+        response.update(ok=True, status='reachable', scope='reachability')
+    return response
+
+
+def _draft_check_services(services, manual_purposes, model_ids):
+    chat_enabled = services['chat']['supported'] and services['chat']['enabled']
+    results = {}
+    catalog_purposes = []
+    reachability_purposes = {}
     for purpose, entry in services.items():
         if not entry['supported']:
             results[purpose] = {'status': 'not_applicable'}
@@ -344,37 +369,73 @@ async def verify_ephemeral_connection(form: ProviderConnectionCreate, user=Depen
         if not entry['enabled']:
             results[purpose] = {'status': 'disabled'}
             continue
-        if entry['discovery'] != 'remote':
-            # A preset or manual service has no catalog to fetch. It reports
-            # "not applicable", never a catalog failure.
-            results[purpose] = {'status': 'not_applicable', 'models': entry['preset_models']}
+
+        results[purpose] = {'status': 'not_applicable', 'models': entry['preset_models']}
+        if purpose == 'chat':
+            if entry['discovery'] == 'remote':
+                catalog_purposes.append(purpose)
             continue
+        if not chat_enabled:
+            reachability_purposes[purpose] = entry
+        elif entry['discovery'] == 'preset':
+            # Loading media presets alongside the chat catalog is local.
+            continue
+        elif (
+            entry['discovery'] == 'remote'
+            and purpose not in manual_purposes
+            and not model_ids
+            and entry['endpoint_kind'] != 'endpoint_url'
+        ):
+            catalog_purposes.append(purpose)
+        else:
+            reachability_purposes[purpose] = entry
+
+    return results, catalog_purposes, reachability_purposes
+
+
+async def _check_draft_catalog(connection, user, purposes, response):
+    results = response['services']
+    try:
+        models = await discover_connection_models(connection, user)
+    except HTTPException as exc:
+        error = catalog_error(exc)
+        response.update(status='failed', scope='catalog', error=error, detail=error['hint'])
+        for purpose in purposes:
+            results[purpose] = {'status': 'failed', 'scope': 'catalog', 'error': error}
+        return JSONResponse(status_code=exc.status_code, content=response)
+
+    error = next((model['catalog_error'] for model in models if model.get('catalog_error')), None)
+    status = 'manual' if error else 'connected'
+    response.update(ok=error is None, status=status, scope='catalog')
+    if 'chat' in purposes:
+        response['models'] = models
+    if error:
+        response['error'] = error
+    for purpose in purposes:
+        results[purpose] = {'status': status, 'scope': 'catalog'}
+        if purpose == 'chat':
+            results[purpose]['models'] = models
+        if error:
+            results[purpose]['error'] = error
+    return None
+
+
+async def _check_draft_media_endpoint(purpose, entry):
+    if endpoint := entry['endpoint']:
         try:
-            if purpose == 'chat':
-                verified = await verify_provider_connection(connection, user)
-                models = await discover_connection_models(connection, user)
-                results[purpose] = {'status': 'connected' if verified else 'manual', 'models': models}
-            else:
-                await verify_provider_connection(connection, user)
-                results[purpose] = {'status': 'connected'}
-        except HTTPException as exc:
-            # The taxonomy travels with the response: the wizard needs the
-            # stage, the reason and the suggested action to offer a recovery
-            # entry.
-            if not is_provider_error(exc):
-                raise
-            failures.append((purpose, exc))
-            results[purpose] = {'status': 'failed', 'error': catalog_error(exc)}
-    if failures and probeable == ['chat']:
-        # The legacy single-service flow keeps its error response.
-        return provider_error_response(failures[0][1])
-    ok = verified and not failures
-    return {
-        'ok': ok,
-        'status': 'connected' if ok else ('failed' if failures else 'manual'),
-        'models': models,
-        'services': results,
-    }
+            await probe_provider_endpoint(endpoint)
+        except ProviderRequestError as exc:
+            error = error_from_exception(exc)
+            error.update(stage=STAGE_REACHABILITY, purpose=purpose)
+        else:
+            return {'status': 'reachable', 'scope': 'reachability'}
+    else:
+        error = build_error(
+            CONNECTION, 400, hint=entry.get('configuration_error'), retryable=False,
+            stage=STAGE_REACHABILITY, reason=REASON_INVALID_PARAMETERS,
+            suggested_action=ACTION_INSPECT_CONNECTION, purpose=purpose,
+        )
+    return {'status': 'failed', 'scope': 'reachability', 'error': error}
 
 
 @router.post('/connections')
@@ -776,61 +837,72 @@ async def fetch_connection_models(
             raise HTTPException(
                 400, declaration.get('unsupported_reason') or '该提供商不支持此服务'
             )
-        if declaration.get('discovery') != 'remote':
-            return {
-                'candidates': [
-                    {
-                        'upstream_id': model['upstream_id'],
-                        'display_name': model.get('display_name') or model['upstream_id'],
-                        'capabilities': [],
-                        'uses': model.get('uses') or {},
-                    }
-                    for model in declaration.get('preset_models') or []
-                ],
-                'error': None,
-                'status': 'not_applicable',
-                'fetched_at': int(time.time()),
-            }
+        services = [declaration]
+    else:
+        services = [entry for entry in resolved_services(connection).values() if entry['supported'] and entry['enabled']]
+    if not any(entry['discovery'] == 'remote' for entry in services):
+        return {
+            'candidates': [
+                {
+                    'upstream_id': model['upstream_id'],
+                    'display_name': model.get('display_name') or model['upstream_id'],
+                    'capabilities': [],
+                    'uses': model.get('uses') or {},
+                }
+                for entry in services
+                for model in entry.get('preset_models') or []
+            ],
+            'error': None,
+            'status': 'not_applicable',
+            'fetched_at': int(time.time()),
+        }
+
     stamp = catalog_fingerprint(connection)
     try:
         candidates = await discover_connection_models(connection, user)
     except Exception as exc:
+        candidates = []
         error = catalog_error(exc)
-        await write_snapshot(
-            connection,
-            user.id,
-            {'fingerprint': stamp, 'models': [], 'error': error, 'generation': '', 'updated_at': int(time.time())},
-            db,
-        )
-        await db.commit()
-        return {'candidates': [], 'error': error, 'status': 'failed', 'fetched_at': int(time.time())}
+    else:
+        error = next((model['catalog_error'] for model in candidates if model.get('catalog_error')), None)
+    if error and error['category'] not in ('authentication', 'rate_limit'):
+        # New connections store manual selections in the whitelist. Older ones
+        # can still return candidate IDs directly from config.model_ids.
+        candidates_by_id = {candidate['upstream_id']: candidate for candidate in candidates}
+        for model in await connection_models(connection, db):
+            if model.get('source') == 'manual' and (not purpose or purpose in model.get('uses', {})):
+                candidates_by_id[model['upstream_id']] = {**model, 'catalog_error': error}
+        candidates = list(candidates_by_id.values())
+    status = 'ok' if error is None else ('manual' if candidates else 'failed')
+    fetched_at = int(time.time())
     await write_snapshot(
         connection,
         user.id,
         {
             'fingerprint': stamp,
             'models': candidates,
-            'error': None,
-            'generation': str(uuid.uuid4()),
-            'updated_at': int(time.time()),
+            'error': error,
+            'generation': str(uuid.uuid4()) if candidates else '',
+            'updated_at': fetched_at,
         },
         db,
     )
-    connection.status = 'connected'
+    if status == 'ok':
+        connection.status = 'connected'
     await db.commit()
     return {
         'candidates': [
             {
                 'upstream_id': candidate['upstream_id'],
-                'display_name': candidate.get('name') or candidate['upstream_id'],
+                'display_name': candidate.get('display_name') or candidate.get('name') or candidate['upstream_id'],
                 'capabilities': candidate.get('capabilities') or [],
                 'uses': candidate.get('uses') or {},
             }
             for candidate in candidates
         ],
-        'error': None,
-        'status': 'ok',
-        'fetched_at': int(time.time()),
+        'error': error,
+        'status': status,
+        'fetched_at': fetched_at,
     }
 
 
