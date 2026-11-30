@@ -16,7 +16,6 @@ from open_webui.models.provider_connections import (
     ProviderConnectionUpdate,
     new_provider_connection,
 )
-from open_webui.utils.apps import validate_app_url
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.provider_capabilities import ADAPTERS, provider_family, validate_model_uses
 from open_webui.utils.media_assignment import (
@@ -32,6 +31,7 @@ from open_webui.utils.provider_errors import (
     is_provider_error,
     provider_error_response,
 )
+from open_webui.utils.provider_http import validate_provider_url
 from open_webui.utils.provider_media import (
     MEDIA_PURPOSES,
     resolve_service,
@@ -186,9 +186,9 @@ def _validate_form(form: ProviderConnectionCreate, user):
         raise HTTPException(400, 'Custom API type must be openai or responses')
     if config.get('base_url'):
         try:
-            validate_app_url(config['base_url'].rstrip('/'))
+            validate_provider_url(config['base_url'])
         except ValueError:
-            raise HTTPException(400, 'Provider URL must be a valid HTTPS endpoint') from None
+            raise HTTPException(400, 'Provider URL must be a valid HTTP(S) endpoint') from None
     model_ids = config.get('model_ids', [])
     if (
         not isinstance(model_ids, list)
@@ -496,9 +496,9 @@ async def update_connection(
             raise HTTPException(400, 'Custom API type must be openai or responses')
         if config.get('base_url'):
             try:
-                validate_app_url(config['base_url'].rstrip('/'))
+                validate_provider_url(config['base_url'])
             except ValueError:
-                raise HTTPException(400, 'Provider URL must be a valid HTTPS endpoint') from None
+                raise HTTPException(400, 'Provider URL must be a valid HTTP(S) endpoint') from None
         if connection.provider_id == 'custom' and not config.get('base_url'):
             raise HTTPException(400, 'A base URL is required for custom providers')
         _validate_bailian_config(connection.provider_id, config)

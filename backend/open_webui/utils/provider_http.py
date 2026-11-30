@@ -1,24 +1,21 @@
 """Outbound HTTP for provider connections.
 
-Fork-owned module. The upstream `utils/apps.py` SSRF guard is reused only for
-URL validation; its DNS-level private-address rejection is deliberately not
-reused, because it also rejects the RFC 2544 benchmark range
-(198.18.0.0/15) that proxy stacks such as Clash use for fake-IP DNS. That
-collision made every provider on a proxied host fail with an opaque HTTP 502.
-
-The guard stays strict by default. An operator may opt in to a specific range
-through `PROVIDER_ALLOWED_IP_RANGES` (comma-separated CIDRs). When a request is
-blocked the failure is reported as `provider_network` with the resolved address
-included, never as a generic network error.
+Provider endpoints support HTTP and HTTPS. Private destinations require an
+exact origin in `APP_ALLOWED_PRIVATE_ORIGINS` or an address in
+`PROVIDER_ALLOWED_IP_RANGES` (comma-separated CIDRs). The latter also supports
+proxy fake-IP ranges such as 198.18.0.0/15. Blocked requests are reported as
+`provider_network` with the resolved address.
 """
 
 import ipaddress
 import json
 import os
+from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
-from open_webui.utils.apps import validate_app_url
+from open_webui.utils.apps import get_app_url_origin
 from open_webui.utils.provider_errors import (
     ACTION_CHECK_SERVER_NETWORK,
     ACTION_REPLACE_KEY,
@@ -48,6 +45,22 @@ class ProviderAddressBlocked(Exception):
         self.host = host
         self.addresses = addresses
         super().__init__(f'Provider endpoint resolves to a prohibited address: {host}')
+
+
+def validate_provider_url(url: str) -> bool:
+    """Validate a provider endpoint and return whether its exact origin allows private addresses."""
+    if not isinstance(url, str):
+        raise ValueError('Invalid provider URL')
+    origin = get_app_url_origin(url)
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('http', 'https') or parsed.query:
+        raise ValueError('Invalid provider URL')
+    private_origins = {
+        get_app_url_origin(value.strip())
+        for value in os.getenv('APP_ALLOWED_PRIVATE_ORIGINS', '').split(',')
+        if value.strip()
+    }
+    return origin in private_origins
 
 
 def allowed_ip_networks() -> list:
@@ -107,21 +120,26 @@ class ProviderTCPConnector(aiohttp.TCPConnector):
         self.allow_private = allow_private
         self.allowed_networks = allowed_networks if allowed_networks is not None else []
 
-    async def _resolve_host(self, host, port, traces=None):
-        addresses = await super()._resolve_host(host, port, traces)
+    def _check_addresses(self, host: str, addresses: Iterable[str]) -> None:
         if self.allow_private:
-            return addresses
-        blocked = []
-        for entry in addresses:
-            ip_address = entry['host']
-            if is_public_ip_address(ip_address):
-                continue
-            if is_explicitly_allowed(ip_address, self.allowed_networks):
-                continue
-            blocked.append(ip_address)
+            return
+        blocked = [
+            address
+            for address in addresses
+            if not is_public_ip_address(address) and not is_explicitly_allowed(address, self.allowed_networks)
+        ]
         if blocked:
             raise ProviderAddressBlocked(host, blocked)
+
+    async def _resolve_host(self, host, port, traces=None):
+        addresses = await super()._resolve_host(host, port, traces)
+        self._check_addresses(host, (entry['host'] for entry in addresses))
         return addresses
+
+    async def _wrap_create_connection(self, *args, addr_infos, req, **kwargs):
+        # Apply the same policy to the socket targets, including literal addresses.
+        self._check_addresses(req.url.raw_host, (address[4][0] for address in addr_infos))
+        return await super()._wrap_create_connection(*args, addr_infos=addr_infos, req=req, **kwargs)
 
 
 async def _read_bounded_body(response, limit: int = MAX_RESPONSE_BYTES) -> bytes:
@@ -165,7 +183,7 @@ async def provider_request_json(
     if body is not None:
         request_headers['Content-Type'] = 'application/json'
 
-    allow_private = validate_app_url(url.split('?', 1)[0])
+    allow_private = validate_provider_url(url.split('?', 1)[0])
     networks = allowed_networks if allowed_networks is not None else allowed_ip_networks()
     connector = ProviderTCPConnector(allow_private=allow_private, allowed_networks=networks)
 

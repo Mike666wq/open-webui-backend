@@ -133,7 +133,8 @@ async def verify():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     base = f'http://127.0.0.1:{port}/v1'
-    os.environ['APP_ALLOWED_PRIVATE_ORIGINS'] = f'http://127.0.0.1:{port}'
+    os.environ['APP_ALLOWED_PRIVATE_ORIGINS'] = ''
+    os.environ['PROVIDER_ALLOWED_IP_RANGES'] = '127.0.0.1/32'
 
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://provider-test') as client:
@@ -265,6 +266,12 @@ async def verify():
                 )
                 ids[account['id']] = stable_model_id(connection['id'], 'same-model')
                 assert 'credential' not in connection and 'api_key' not in connection
+                await call(
+                    'PATCH',
+                    f'/api/v1/providers/connections/{connection["id"]}',
+                    {'config': {'base_url': base + '/', 'model_ids': ['same-model']}},
+                    account['token'],
+                )
                 await call('POST', f'/api/v1/providers/connections/{connection["id"]}/verify', {}, account['token'])
                 await call(
                     'PUT',
@@ -278,9 +285,12 @@ async def verify():
                 )
 
             # Keep legacy model discovery offline; provider traffic still reaches the loopback upstream.
-            from open_webui.utils import models as registry
+            from open_webui.utils import chatgpt_auth, models as registry
 
-            with patch.object(registry, 'get_all_base_models', return_value=[]):
+            with (
+                patch.object(registry, 'get_all_base_models', return_value=[]),
+                patch.object(chatgpt_auth, 'OPENAI_API', base),
+            ):
                 for account, other in ((alice, bob), (bob, alice)):
                     listing = await call('GET', '/api/models', token=account['token'])
                     visible = {model['id'] for model in listing['data']}
@@ -353,7 +363,7 @@ async def verify():
 
             # Route a connected OAuth account through real HTTP and the saved
             # chat/socket middleware, not just a raw SSE passthrough API call.
-            from open_webui.utils import chatgpt_auth, middleware
+            from open_webui.utils import middleware
 
             oauth_model = stable_model_id(connected['connection_id'], 'same-model')
             with (
