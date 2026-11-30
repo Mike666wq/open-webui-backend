@@ -53,6 +53,7 @@ from open_webui.env import (
 )
 from open_webui.events import EVENTS, publish_event
 from open_webui.models.config import Config
+from open_webui.routers import asr_gateway
 from open_webui.routers.audio import realtime
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
@@ -1161,6 +1162,7 @@ async def _transcribe_openai(
     from open_webui.utils.provider_capabilities import provider_family
 
     r = None
+    is_gateway = False
     try:
         connection = None
         if use_provider:
@@ -1195,6 +1197,9 @@ async def _transcribe_openai(
             api_key = await Config.get('audio.stt.openai.api_key')
             api_base_url = await Config.get('audio.stt.openai.api_base_url')
             request_format = (await Config.get('audio.stt.openai.api_request_format') or 'multipart').lower()
+            is_gateway = asr_gateway.is_legacy_gateway(api_base_url)
+            if is_gateway:
+                await asr_gateway.check_gateway_for_transcription()
 
         headers = {'Authorization': f'Bearer {api_key}'}
         trace_id = None
@@ -1271,12 +1276,19 @@ async def _transcribe_openai(
     except HTTPException:
         raise
     except TimeoutError:
+        if is_gateway:
+            raise HTTPException(504, '语音转写服务响应超时，请稍后重试。') from None
         raise HTTPException(504, 'Transcription provider timed out; the request may have been charged') from None
     except aiohttp.ClientConnectorCertificateError:
         raise HTTPException(502, 'Transcription provider TLS certificate validation failed') from None
     except aiohttp.ClientConnectorError:
+        if is_gateway:
+            raise HTTPException(502, '无法连接语音转写服务，请稍后重试或联系管理员。') from None
         raise HTTPException(502, 'Could not connect to the transcription provider (DNS or network failure)') from None
     except Exception as e:
+        if is_gateway and isinstance(e, (aiohttp.ClientError, ValueError)):
+            log.warning('ASR gateway transcription failed (%s)', type(e).__name__)
+            raise HTTPException(502, '语音转写服务暂不可用，请稍后重试或联系管理员。') from None
         if use_provider:
             log.warning('Provider transcription failed (%s)', type(e).__name__)
             raise HTTPException(502, 'Could not reach the transcription provider') from None
