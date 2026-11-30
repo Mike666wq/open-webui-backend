@@ -7,10 +7,12 @@ proxy fake-IP ranges such as 198.18.0.0/15. Blocked requests are reported as
 `provider_network` with the resolved address.
 """
 
+import errno
 import ipaddress
 import json
 import os
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,8 +25,10 @@ from open_webui.utils.provider_errors import (
     CONNECTION,
     PROVIDER_NETWORK,
     REASON_ADDRESS_BLOCKED,
+    REASON_CONNECTION_REFUSED,
     REASON_DNS_FAILURE,
     REASON_INVALID_CREDENTIALS,
+    REASON_INVALID_RESPONSE,
     REASON_TIMEOUT,
     REASON_TLS_FAILURE,
     REASON_UNKNOWN,
@@ -183,6 +187,45 @@ async def provider_request_json(
     if body is not None:
         request_headers['Content-Type'] = 'application/json'
 
+    async with _provider_http_response(
+        url, method, timeout=timeout, allowed_networks=allowed_networks,
+        json=body, params=params, headers=request_headers,
+    ) as response:
+        raw = await _read_bounded_body(response)
+        if response.status < 200 or response.status >= 300:
+            raise ProviderRequestError(
+                category_for_status(response.status),
+                response.status,
+                upstream_status=response.status,
+                detail=_status_detail(response.status),
+                retryable=response.status >= 500,
+                reason=_reason_for_status(response.status),
+                suggested_action=_action_for_status(response.status),
+            )
+        try:
+            return json.loads(raw) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            raise ProviderRequestError(
+                PROVIDER_NETWORK,
+                502,
+                detail='Provider returned an invalid response',
+                hint='厂商返回的内容不是合法 JSON，请确认 API 地址指向正确的接口根路径。',
+                retryable=False,
+                reason=REASON_INVALID_RESPONSE,
+                suggested_action=ACTION_CHECK_SERVER_NETWORK,
+            ) from None
+
+
+async def probe_provider_endpoint(url: str, *, timeout: int = DEFAULT_TIMEOUT) -> None:
+    """Check whether a validated media endpoint responds to a credential-free HEAD."""
+    async with _provider_http_response(url, 'HEAD', timeout=timeout):
+        pass
+
+
+@asynccontextmanager
+async def _provider_http_response(
+    url: str, method: str, *, timeout: int, allowed_networks: list | None = None, **request_kwargs
+):
     allow_private = validate_provider_url(url.split('?', 1)[0])
     networks = allowed_networks if allowed_networks is not None else allowed_ip_networks()
     connector = ProviderTCPConnector(allow_private=allow_private, allowed_networks=networks)
@@ -194,33 +237,9 @@ async def provider_request_json(
             trust_env=False,
         ) as session:
             async with session.request(
-                method, url, json=body, params=params, headers=request_headers, allow_redirects=False
+                method, url, allow_redirects=False, **request_kwargs
             ) as response:
-                raw = await _read_bounded_body(response)
-                if response.status < 200 or response.status >= 300:
-                    raise ProviderRequestError(
-                        category_for_status(response.status),
-                        response.status,
-                        upstream_status=response.status,
-                        detail=_status_detail(response.status),
-                        retryable=response.status >= 500,
-                        reason=_reason_for_status(response.status),
-                        suggested_action=_action_for_status(response.status),
-                    )
-                try:
-                    return json.loads(raw) if raw else {}
-                except (ValueError, UnicodeDecodeError):
-                    raise ProviderRequestError(
-                        PROVIDER_NETWORK,
-                        502,
-                        detail='Provider returned an invalid response',
-                        hint='厂商返回的内容不是合法 JSON，请确认 API 地址指向正确的接口根路径。',
-                        retryable=False,
-                        reason=REASON_UNKNOWN,
-                        suggested_action=ACTION_CHECK_SERVER_NETWORK,
-                    ) from None
-    except ProviderRequestError:
-        raise
+                yield response
     except ProviderAddressBlocked as exc:
         raise ProviderRequestError(
             PROVIDER_NETWORK,
@@ -253,17 +272,23 @@ async def provider_request_json(
             CONNECTION,
             502,
             detail='Could not reach the provider',
-            hint='连接厂商超时或被拒绝，请检查服务器出网网络与代理设置。',
+            hint='连接供应商超时。请从 WebUI 服务器检查目标地址、网络和防火墙。',
             reason=REASON_TIMEOUT,
             suggested_action=ACTION_CHECK_SERVER_NETWORK,
         ) from None
-    except aiohttp.ClientError:
+    except aiohttp.ClientError as exc:
+        refused = isinstance(exc, aiohttp.ClientConnectorError) and exc.os_error.errno == errno.ECONNREFUSED
+        hint = (
+            '目标端口拒绝连接。请确认供应商服务已启动，端口正确，并且服务监听在局域网地址上。'
+            if refused
+            else '无法连接供应商。请从 WebUI 服务器检查目标地址、网络和代理。'
+        )
         raise ProviderRequestError(
             CONNECTION,
             502,
             detail='Could not reach the provider',
-            hint='连接厂商超时或被拒绝，请检查服务器出网网络与代理设置。',
-            reason=REASON_UNKNOWN,
+            hint=hint,
+            reason=REASON_CONNECTION_REFUSED if refused else REASON_UNKNOWN,
             suggested_action=ACTION_CHECK_SERVER_NETWORK,
         ) from None
 
