@@ -124,13 +124,17 @@ class ChatSearchSQLTests(unittest.TestCase):
     def test_postgres_uses_jsonb_function_for_history_messages(self):
         sql = chat_search_message_content_match_sql('postgresql', 'term')
         self.assertNotIn('json_each(Chat.chat#>', sql)
-        self.assertIn('jsonb_each(Chat.chat#>', sql)
+        # jsonb_each is guarded by json_typeof so a missing or non-object
+        # history cannot make the search statement fail.
+        self.assertIn('jsonb_each(', sql)
+        self.assertIn("json_typeof(Chat.chat#>'{history,messages}')", sql)
         self.assertIn("jsonb_typeof(history_message.value->'content')", sql)
 
     def test_postgres_statement_compiles_with_literal_params(self):
         stmt = select(Chat.id).where(text(chat_search_message_content_match_sql('postgresql', 'term')))
         compiled = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={'literal_binds': True}))
-        self.assertIn('jsonb_each(chat.chat#>', compiled.lower())
+        self.assertIn('jsonb_each(', compiled.lower())
+        self.assertIn("chat.chat#>'{history,messages}'", compiled.lower())
         self.assertNotIn('json_each(chat.chat#>', compiled.lower())
 
     def test_sqlite_branch_is_unchanged(self):
