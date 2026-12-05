@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from copy import deepcopy
+import json
 import logging
 import re
 import time
@@ -18,7 +19,9 @@ from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.folders import Folders
 from open_webui.models.tags import Tag, TagModel, Tags
+from open_webui.utils import chat_history_cache
 from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
     JSON,
@@ -31,6 +34,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     and_,
+    cast,
     delete,
     exists,
     func,
@@ -45,8 +49,108 @@ from sqlalchemy.sql import case, exists
 from sqlalchemy.sql.expression import bindparam
 
 log = logging.getLogger(__name__)
+# Sentinel for "leave this column untouched" in partial updates.
+_UNSET = object()
 ACTIVE_CHAT_GAP_SECONDS = 30 * 60
 CHAT_SEARCH_FILTER_PREFIXES = ('tag:', 'folder:', 'pinned:', 'archived:', 'shared:')
+# Fields an explicit message delta may never set on an existing message:
+# identity/ownership and the tree are server-owned (the tree is rebuilt from
+# parentId links, so childrenIds from a snapshot is ignored).
+_DELTA_UPDATE_DENYLIST = frozenset(
+    {
+        'id',
+        'chat_id',
+        'user_id',
+        'childrenIds',
+        'parentId',
+        'parent_id',
+        'role',
+        'timestamp',
+        'created_at',
+        'updated_at',
+    }
+)
+# On an insert ``role`` and ``timestamp`` are legitimate; only identity and the
+# derived tree are rejected.
+_DELTA_INSERT_DENYLIST = frozenset(
+    {'id', 'chat_id', 'user_id', 'childrenIds', 'parentId', 'parent_id', 'updated_at'}
+)
+# The legacy (unmarked) merge keeps the old whole-history freedom for tree links.
+_DELTA_LEGACY_DENYLIST = {
+    'update': _DELTA_UPDATE_DENYLIST - {'parentId', 'parent_id'},
+    'insert': _DELTA_INSERT_DENYLIST - {'parentId', 'parent_id'},
+}
+# A marked (row-authoritative) chat cannot accept a whole-history snapshot: the
+# rows win, so accepting it would report a save that never happened. The client
+# must send ``message_delta`` instead.
+MARKED_CHAT_HISTORY_ERROR = 'chat_history_not_writable'
+
+
+def _refuse_marked_history_write(chat: dict) -> None:
+    """Refuse a whole-history payload before a marked chat writes anything."""
+    if 'history' not in chat and 'messages' not in chat:
+        return
+    raise HTTPException(
+        status_code=409,
+        detail={
+            'code': MARKED_CHAT_HISTORY_ERROR,
+            'message': 'This conversation stores its messages as rows; '
+            'send message_delta instead of a whole history.',
+        },
+    )
+
+
+# Top-level chat keys a marked chat may patch in place. A fixed set keeps the
+# JSON path a constant identifier instead of user-controlled SQL text.
+MARKED_PATCH_KEYS = frozenset({'models', 'params', 'files', 'tags', 'title'})
+
+
+def _sanitize_patch_value(value):
+    """Same null-byte cleaning every other chat write applies."""
+    return sanitize_data_for_db(value)
+
+
+def _json_key_patch_expression(dialect: str, patch: dict):
+    """An UPDATE expression that sets JSON keys without reading the blob.
+
+    Only keys in ``MARKED_PATCH_KEYS`` reach here (the caller falls back to the
+    merge path otherwise), so the path segment is a known identifier rather than
+    caller-supplied SQL text, and PostgreSQL receives it as a typed ``text[]``
+    bind parameter.
+    """
+    expression = Chat.chat
+    for index, (key, value) in enumerate(patch.items()):
+        assert key in MARKED_PATCH_KEYS, key
+        encoded = bindparam(f'meta_patch_{index}', json.dumps(_sanitize_patch_value(value)), type_=Text())
+        if dialect == 'postgresql':
+            from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+
+            path = bindparam(f'meta_path_{index}', [key], type_=ARRAY(Text()))
+            expression = cast(func.jsonb_set(cast(expression, JSONB), path, cast(encoded, JSONB)), JSON)
+        else:
+            # ``json()`` marks the bound text as a JSON value instead of a JSON
+            # string, so objects and arrays keep their shape.
+            expression = func.json_set(expression, f'$.{key}', func.json(encoded))
+    return expression
+
+_DELTA_ROLES = frozenset({'user', 'assistant', 'system'})
+# Message keys backed by a real column (plus their JSON aliases). A ``null``
+# clears a column, but a key stored in ``ext`` has to be removed from it —
+# ``_ext_of`` drops ``None`` values, so a null alone would leave the old value.
+_DELTA_COLUMN_KEYS = frozenset({column.key for column in ChatMessage.__table__.columns}) | {
+    'parentId',
+    'model',
+    'statusHistory',
+    'contextSummary',
+    'chat_id',
+}
+
+
+def _epoch_seconds(value: Any) -> int:
+    """Seconds from an epoch value that may be stored in milliseconds."""
+    if not isinstance(value, (int, float)):
+        return 0
+    return int(value / 1000) if value > 10_000_000_000 else int(value)
 
 
 def chat_search_content_query(text: str) -> str:
@@ -59,18 +163,38 @@ def chat_search_terms(text: str) -> list[str]:
 
 
 def chat_search_message_content_match_sql(dialect_name: str, key: str) -> str:
+    """SQL fragment: does this chat's content match ``:key``?
+
+    Normalized rows are always searched. The embedded blob is only consulted for
+    a chat that is not marked normalized — for a marked chat the blob may hold
+    deleted or superseded text, so matching it would surface a chat whose text
+    no longer exists.
+    """
     if dialect_name == 'sqlite':
         return f"""
         (
             EXISTS (
                 SELECT 1
-                FROM json_each(Chat.chat, '$.history.messages') AS history_message
-                WHERE LOWER(history_message.value->>'content') LIKE '%' || :{key} || '%'
+                FROM chat_message AS message
+                WHERE message.chat_id = Chat.id
+                AND message.user_id = Chat.user_id
+                AND json_type(message.content) = 'text'
+                AND LOWER(json_extract(message.content, '$')) LIKE '%' || :{key} || '%'
             )
-            OR EXISTS (
-                SELECT 1
-                FROM json_each(Chat.chat, '$.messages') AS legacy_message
-                WHERE LOWER(legacy_message.value->>'content') LIKE '%' || :{key} || '%'
+            OR (
+                Chat.messages_normalized_at IS NULL
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM json_each(Chat.chat, '$.history.messages') AS history_message
+                        WHERE LOWER(history_message.value->>'content') LIKE '%' || :{key} || '%'
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM json_each(Chat.chat, '$.messages') AS legacy_message
+                        WHERE LOWER(legacy_message.value->>'content') LIKE '%' || :{key} || '%'
+                    )
+                )
             )
         )
         """
@@ -83,20 +207,31 @@ def chat_search_message_content_match_sql(dialect_name: str, key: str) -> str:
                 FROM chat_message AS message
                 WHERE message.chat_id = Chat.id
                 AND message.user_id = Chat.user_id
-                AND json_typeof(message.content) = 'string'
-                AND LOWER(message.content #>> '{{}}') LIKE '%' || :{key} || '%'
+                AND jsonb_typeof(message.content::jsonb) = 'string'
+                AND LOWER(message.content::jsonb #>> '{{}}') LIKE '%' || :{key} || '%'
             )
-            OR EXISTS (
-                SELECT 1
-                FROM jsonb_each(Chat.chat#>'{{history,messages}}') AS history_message
-                WHERE jsonb_typeof(history_message.value->'content') = 'string'
-                AND LOWER(history_message.value->>'content') LIKE '%' || :{key} || '%'
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM json_array_elements(Chat.chat->'messages') AS legacy_message
-                WHERE json_typeof(legacy_message->'content') = 'string'
-                AND LOWER(legacy_message->>'content') LIKE '%' || :{key} || '%'
+            OR (
+                Chat.messages_normalized_at IS NULL
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM jsonb_each(
+                            CASE WHEN json_typeof(Chat.chat#>'{{history,messages}}') = 'object'
+                                 THEN (Chat.chat#>'{{history,messages}}')::jsonb ELSE '{{}}'::jsonb END
+                        ) AS history_message
+                        WHERE jsonb_typeof(history_message.value->'content') = 'string'
+                        AND LOWER(history_message.value->>'content') LIKE '%' || :{key} || '%'
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM json_array_elements(
+                            CASE WHEN json_typeof(Chat.chat->'messages') = 'array'
+                                 THEN Chat.chat->'messages' ELSE '[]'::json END
+                        ) AS legacy_message
+                        WHERE json_typeof(legacy_message->'content') = 'string'
+                        AND LOWER(legacy_message->>'content') LIKE '%' || :{key} || '%'
+                    )
+                )
             )
         )
         """
@@ -153,6 +288,9 @@ class Chat(Base):  # database table mapping for chat entity
 
     last_read_at = Column(BigInteger, nullable=True)
     timer_at = Column(BigInteger, nullable=True)  # ns due time, set only while a timer chat waits to be claimed
+    # Set once chat_message rows are known complete for this chat's graph.
+    # Only a marked chat may drop its legacy embedded history.
+    messages_normalized_at = Column(BigInteger, nullable=True)
 
     __table_args__ = (
         # Performance indexes for common queries
@@ -209,6 +347,7 @@ class ChatModel(BaseModel):
 
     last_read_at: int | None = None
     timer_at: int | None = None
+    messages_normalized_at: int | None = None
 
     @field_validator('variables', mode='before')
     @classmethod
@@ -251,10 +390,40 @@ class ChatFileModel(BaseModel):
 ####################
 
 
+class ChatMessageDelta(BaseModel):
+    """Explicit, per-message change set carried by ``POST /api/v1/chats/{id}``.
+
+    ``messages`` maps a message id to the fields the caller intentionally
+    changed; ``currentId`` moves the active pointer. Only those fields are
+    applied to a marked (row-authoritative) chat, inside one row lock:
+
+    - ``childrenIds`` is derived from ``parentId`` links and never taken from
+      the payload, so a snapshot cannot cut a branch it does not know about;
+    - ``user_id``/``role``/``timestamp`` of an existing message are
+      server-owned and ignored, so a write cannot change ownership or order;
+    - a message absent from the rows is inserted only when it is genuinely
+      newer than every stored message, so a stale copy of a deleted message
+      cannot be resurrected;
+    - a still-generating assistant message is only written when the delta
+      completes it (``done: true``), so a stale edit cannot overwrite live
+      output.
+
+    ``base_updated_at`` is the optional version (the chat's ``updated_at`` the
+    client read). When sent, a row that changed after it is left untouched.
+    An unmarked chat keeps the legacy contract: the delta is merged into the
+    stored history exactly like a partial history write.
+    """
+
+    messages: dict[str, dict] = {}
+    currentId: str | None = None
+    base_updated_at: int | None = None
+
+
 class ChatForm(BaseModel):
     chat: dict
     variables: dict | None = None
     folder_id: str | None = None
+    message_delta: ChatMessageDelta | None = None
 
 
 class ChatImportForm(ChatForm):
@@ -292,6 +461,10 @@ class ChatResponse(BaseModel):
     summary: str | None = None
     current_message_id: str | None = None
     context_usage: dict | None = None
+    # Nullable on purpose: a client reading one chat needs to know whether its
+    # messages are row-authoritative (marked) before choosing a write shape.
+    # Shared-chat snapshots never carry it.
+    messages_normalized_at: int | None = None
 
     @field_validator('variables', mode='before')
     @classmethod
@@ -405,10 +578,121 @@ class ChatTable:
             chat = await session.get(Chat, id, with_for_update=True)
             yield session, chat
             await session.commit()
+            # Backstop: anything written through this transaction drops the
+            # request-scoped history for the chat, after the commit so a later
+            # read in the same request cannot cache pre-commit data.
+            chat_history_cache.invalidate(id)
+
+    @asynccontextmanager
+    async def _marked_chat_transaction(self, id: str):
+        """Lock a marked chat row without loading or rewriting its blob.
+
+        Only scalar columns are selected, so ``chat.chat`` is never
+        deserialized. Yields ``(session, row)`` where ``row`` is a lightweight
+        row exposing ``id``/``user_id``/``title``/``current_message_id``/
+        ``messages_normalized_at``. Yields ``(session, None)`` if the chat is
+        gone.
+        """
+        async with get_async_db() as session:
+            if session.bind.dialect.name == 'sqlite':
+                await session.execute(text('BEGIN IMMEDIATE'))
+            result = await session.execute(
+                select(
+                    Chat.id,
+                    Chat.user_id,
+                    Chat.title,
+                    Chat.current_message_id,
+                    Chat.messages_normalized_at,
+                    Chat.created_at,
+                )
+                .where(Chat.id == id)
+                .with_for_update()
+            )
+            row = result.first()
+            yield session, row
+            await session.commit()
+            chat_history_cache.invalidate(id)
+
+    async def _chat_scalars(self, id: str) -> Any | None:
+        """Scalar columns of one chat, without the embedded blob."""
+        async with get_async_db() as session:
+            return (
+                await session.execute(
+                    select(
+                        Chat.id,
+                        Chat.user_id,
+                        Chat.title,
+                        Chat.current_message_id,
+                        Chat.messages_normalized_at,
+                        Chat.created_at,
+                        Chat.folder_id,
+                        Chat.meta,
+                        Chat.share_id,
+                    ).where(Chat.id == id)
+                )
+            ).first()
+
+    async def _can_write_marked_chat(self, id: str, user, row=None) -> bool:
+        """Write check for a marked chat that avoids loading the blob.
+
+        The owner case is decided from scalar columns the caller already read.
+        Any non-owner path (shared continuation, folder grants, admin) falls
+        back to the full access check so permissions stay identical.
+        """
+        row = row if row is not None else await self._chat_scalars(id)
+        if row is None or user is None or getattr(user, 'role', None) not in {'user', 'admin'}:
+            return False
+        if row.user_id == user.id:
+            return True
+        return await self.get_accessible_chat_by_id(id, user, permission='write') is not None
+
+    async def _touch_marked_chat(
+        self,
+        session: AsyncSession,
+        id: str,
+        *,
+        current_id=_UNSET,
+        extra: dict | None = None,
+    ) -> None:
+        """Update the small scalar columns of a marked chat row.
+
+        ``extra`` folds the turn's metadata into the same UPDATE, so one turn
+        writes its row once instead of once per key group.
+        """
+        values: dict[str, Any] = {'updated_at': int(time.time())}
+        if current_id is not _UNSET:
+            values['current_message_id'] = current_id
+        if extra:
+            values.update(extra)
+        await session.execute(update(Chat).where(Chat.id == id).values(**values))
+        chat_history_cache.invalidate(id)
 
     @asynccontextmanager
     async def edit_message_output(self, chat_id: str, message_id: str):
-        """Read and modify tool state under the same lock, updating both message stores."""
+        """Read and modify tool state under the same lock, updating both message stores.
+
+        A marked chat is handled entirely through its row: the embedded history
+        is neither read nor rewritten.
+        """
+        async with self._marked_chat_transaction(chat_id) as (session, scalar):
+            if scalar is None:
+                yield None
+                return
+            if scalar.messages_normalized_at is not None:
+                row = await ChatMessages.get_message_by_id(f'{chat_id}-{message_id}', db=session)
+                if row is None:
+                    yield None
+                    return
+                message = deepcopy(ChatMessages.row_to_message(row, message_id))
+                yield message
+                message = self._clean_null_bytes(message)
+                await ChatMessages.upsert_message(
+                    message_id, chat_id, message.get('user_id') or scalar.user_id, message, db=session
+                )
+                await self._touch_marked_chat(session, chat_id)
+                await session.commit()
+                return
+
         async with self._chat_transaction(chat_id) as (session, chat):
             if chat is None:
                 yield None
@@ -417,14 +701,9 @@ class ChatTable:
             message = dict(history.get('messages', {}).get(message_id) or {})
             row = await session.get(ChatMessage, f'{chat_id}-{message_id}')
             if row is not None:
-                message.update(
-                    {
-                        ChatMessages.DB_TO_JSON_KEY_MAP.get(column.key, column.key): getattr(row, column.key)
-                        for column in ChatMessage.__table__.columns
-                        if column.key not in ChatMessages.EXCLUDED_COLUMNS
-                    }
-                )
-                message['id'] = message_id
+                # Normalized columns win, but the row's extension keys are kept
+                # too so a fork-specific field is not dropped by a tool update.
+                message.update(ChatMessages.row_to_message(row, message_id))
             if not message:
                 yield None
                 return
@@ -432,6 +711,8 @@ class ChatTable:
             yield message
             message = self._clean_null_bytes(message)
             history.setdefault('messages', {})[message_id] = message
+            # A message edit on an unmarked chat writes history only: the turn's
+            # models/files/variables belong to the turn's own transaction.
             chat.chat = {**(chat.chat or {}), 'history': history}
             flag_modified(chat, 'chat')
             await ChatMessages.upsert_message(
@@ -614,6 +895,7 @@ class ChatTable:
         *,
         internal_meta: dict | None = None,
         timer_at: int | None = None,
+        chat_files: list[tuple[str | None, str]] | None = None,
     ) -> ChatModel | None:
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
@@ -638,30 +920,38 @@ class ChatTable:
 
             chat_item = Chat(**chat.model_dump())
             session.add(chat_item)
-            await session.commit()
+            # The message rows reference the chat by FK; write the row first so the
+            # unit of work never inserts a child before its parent.
+            await session.flush()
 
-            # Dual-write initial messages to chat_message table
-            try:
-                history = form_data.chat.get('history') if isinstance(form_data.chat.get('history'), dict) else {}
-                messages = history.get('messages') if isinstance(history.get('messages'), dict) else {}
-                if not messages and isinstance(form_data.chat.get('messages'), list):
-                    messages = {
-                        message.get('id'): message
-                        for message in form_data.chat['messages']
-                        if isinstance(message, dict) and message.get('id')
-                    }
-                for message_id, message in messages.items():
-                    if isinstance(message, dict) and message.get('role'):
-                        await ChatMessages.upsert_message(
-                            message_id=message_id,
-                            chat_id=id,
-                            user_id=message.get('user_id')
-                            or (message['user'].get('id') if isinstance(message.get('user'), dict) else None)
-                            or user_id,
-                            data=message,
-                        )
-            except Exception as e:
-                log.warning(f'Failed to write initial messages to chat_message table: {e}')
+            # The chat row, its messages, the pointer and the attachment index
+            # commit together: a failed message or chat_file write must not leave
+            # a half-created chat behind.
+            history = form_data.chat.get('history') if isinstance(form_data.chat.get('history'), dict) else {}
+            messages = history.get('messages') if isinstance(history.get('messages'), dict) else {}
+            if not messages and isinstance(form_data.chat.get('messages'), list):
+                messages = {
+                    message.get('id'): message
+                    for message in form_data.chat['messages']
+                    if isinstance(message, dict) and message.get('id')
+                }
+            for message_id, message in messages.items():
+                if isinstance(message, dict) and message.get('role'):
+                    await ChatMessages.upsert_message(
+                        message_id=message_id,
+                        chat_id=id,
+                        user_id=message.get('user_id')
+                        or (message['user'].get('id') if isinstance(message.get('user'), dict) else None)
+                        or user_id,
+                        data=message,
+                        db=session,
+                    )
+
+            if chat_files:
+                await self._insert_chat_files(session, id, chat_files, user_id)
+
+            await session.commit()
+            chat_history_cache.invalidate(id)
 
             return ChatModel.model_validate(chat_item) if chat_item else None
 
@@ -800,7 +1090,62 @@ class ChatTable:
 
             return [ChatModel.model_validate(chat) for chat in chats]
 
-    async def update_chat_by_id(
+    async def patch_chat_metadata_by_id(
+        self,
+        id: str,
+        patch: dict,
+        *,
+        touch: bool = True,
+        hydrate: bool = False,
+    ) -> ChatModel | None:
+        """Patch top-level chat keys on a marked chat without the blob round trip.
+
+        A marked chat's messages live in rows, so saving ``models``/``params``
+        on every turn must not decode and re-encode the embedded history — that
+        copy is what grew with history size. The keys are written with the
+        database's own JSON functions, and the row is never loaded as a model.
+
+        An unmarked chat, a history payload, or any key outside
+        ``MARKED_PATCH_KEYS`` keeps the existing merge-and-rewrite path, so an
+        arbitrary caller-supplied key never becomes part of the SQL.
+        """
+        if 'history' in patch or 'messages' in patch:
+            return await self.update_chat_by_id(id, patch, touch=touch)
+        if not all(isinstance(key, str) and key in MARKED_PATCH_KEYS for key in patch):
+            return await self.update_chat_by_id(id, patch, touch=touch)
+
+        async with get_async_db_context() as session:
+            marked = (
+                await session.execute(
+                    select(Chat.messages_normalized_at).where(Chat.id == id)
+                )
+            ).first()
+            if marked is None:
+                return None
+            if marked[0] is None:
+                return await self.update_chat_by_id(id, patch, touch=touch)
+
+            stmt = update(Chat).where(Chat.id == id)
+            values: dict[str, Any] = {}
+            if touch:
+                values['updated_at'] = int(time.time())
+            if 'title' in patch:
+                values['title'] = self._clean_null_bytes(patch['title'])
+            if patch:
+                values['chat'] = _json_key_patch_expression(session.bind.dialect.name, patch)
+
+            if values:
+                await session.execute(stmt.values(**values))
+                await session.commit()
+            chat_history_cache.invalidate(id)
+
+        # Callers that need the full chat (the save route) ask for a hydrate;
+        # the turn path only needs the write to land.
+        if hydrate:
+            return await self.get_chat_by_id(id)
+        return None
+
+    async def update_chat_by_id(  # noqa: C901
         self,
         id: str,
         chat: dict,
@@ -808,11 +1153,38 @@ class ChatTable:
         *,
         touch: bool = True,
     ) -> ChatModel | None:
-        """Patch top-level chat keys; history is merged so stale writers don't drop messages."""
+        """Patch top-level chat keys; history is merged so stale writers don't drop messages.
+
+        A marked chat is different: its rows are authoritative, so a whole-chat
+        submission must not be merged into the history or written as rows. Only
+        the non-message keys are applied, and the returned model is built from
+        the rows — an old payload therefore cannot overwrite a newer row nor
+        bring a deleted message back. Message changes on a marked chat go
+        through ``apply_message_delta_by_id`` instead.
+        """
         try:
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
                     return None
+
+                if chat_item.messages_normalized_at is not None:
+                    # The rows are authoritative, so a whole-history save cannot
+                    # be applied — and reporting success while dropping the
+                    # caller's messages would only surface on the next read.
+                    # Refuse before any write so nothing is half-applied.
+                    _refuse_marked_history_write(chat)
+                    patch = {key: value for key, value in chat.items() if key not in ('history', 'messages')}
+                    updated = self._clean_null_bytes({**(chat_item.chat or {}), **patch})
+                    chat_item.chat = updated
+                    if 'title' in patch:
+                        chat_item.title = updated.get('title', 'New Chat')
+                    if touch:
+                        chat_item.updated_at = int(time.time())
+                    # Invalidate before hydrating: the transaction's backstop
+                    # runs after this return, and this read must not see the
+                    # pre-write map cached earlier in the same request.
+                    chat_history_cache.invalidate(id)
+                    return await self.hydrate_normalized_history(ChatModel.model_validate(chat_item))
 
                 stored = chat_item.chat or {}
                 updated = {**stored, **chat}
@@ -842,6 +1214,10 @@ class ChatTable:
                             mid, id, message.get('user_id') or chat_item.user_id, message, db=session
                         )
                 return ChatModel.model_validate(chat_item)
+        except HTTPException:
+            # A refused write is an answer, not an internal failure: keep the
+            # status and code the caller needs to tell it apart.
+            raise
         except Exception:
             log.exception('Failed to update chat %s', id)
             return
@@ -862,6 +1238,385 @@ class ChatTable:
                 merged_messages[mid] = message
         return self.merge_history(merged, {})
 
+    async def apply_message_delta_by_id(
+        self,
+        id: str,
+        delta: ChatMessageDelta,
+        *,
+        user: Any | None = None,
+        db: AsyncSession | None = None,
+        chat_patch: dict | None = None,
+    ) -> ChatModel | None:
+        """Apply an explicit per-message delta (see ``ChatMessageDelta``).
+
+        This is the write entry the frontend uses for edits, ratings, message
+        copies and voice insertions. A marked chat applies only the named
+        fields of the named messages in one row lock; the tree is rebuilt from
+        ``parentId`` links afterwards, so a whole snapshot is never merged in.
+        An unmarked chat keeps its legacy behaviour by translating the delta
+        into a partial history write.
+        """
+        delta_messages = {
+            message_id: payload
+            for message_id, payload in ((delta.messages or {}).items())
+            if isinstance(message_id, str) and message_id and isinstance(payload, dict)
+        }
+        # ``None`` cannot distinguish "omitted" from "explicit null", and on a
+        # marked chat those differ: omitting leaves the pointer alone, an
+        # explicit null would ask to clear a tree that must keep one.
+        current_provided = 'currentId' in delta.model_fields_set
+        current_id = delta.currentId if isinstance(delta.currentId, str) and delta.currentId else None
+
+        if user is not None:
+            # Same write check as a turn start: the owner from scalars, any
+            # non-owner through the full access check.
+            scalars = await self._chat_scalars(id)
+            if scalars is None:
+                return None
+            if scalars.messages_normalized_at is not None:
+                allowed = await self._can_write_marked_chat(id, user, row=scalars)
+            else:
+                allowed = await self.get_accessible_chat_by_id(id, user, permission='write') is not None
+            if not allowed:
+                from fastapi import HTTPException
+
+                raise HTTPException(403, 'You cannot change this chat.')
+
+        async with self._marked_chat_transaction(id) as (session, row):
+            if row is None:
+                return None
+            if row.messages_normalized_at is not None:
+                return await self._apply_marked_message_delta(
+                    session,
+                    row,
+                    delta_messages,
+                    current_id,
+                    delta.base_updated_at,
+                    current_provided=current_provided,
+                    chat_patch=chat_patch,
+                )
+
+        if not delta_messages and not current_provided:
+            return await self.get_chat_by_id(id, db=db)
+        # Unmarked chat: keep the legacy contract by translating the delta into a
+        # partial history write. That path stores each submitted message as-is
+        # (merge_history replaces by id), so the patches are completed from the
+        # stored copy first — a delta only carries the changed fields.
+        stored: dict[str, Any] = {}
+        async with get_async_db_context(db) as session:
+            blob = (await session.execute(select(Chat.chat).filter_by(id=id))).scalar_one_or_none()
+            history = (blob or {}).get('history') if isinstance(blob, dict) else None
+            if isinstance(history, dict) and isinstance(history.get('messages'), dict):
+                stored = history['messages']
+        history_messages: dict[str, dict] = {}
+        for message_id, payload in delta_messages.items():
+            base = stored.get(message_id) if isinstance(stored.get(message_id), dict) else None
+            denylist = _DELTA_LEGACY_DENYLIST['update' if base is not None else 'insert']
+            patch = {key: value for key, value in payload.items() if key not in denylist}
+            history_messages[message_id] = {**(base or {}), **patch}
+        return await self.update_chat_by_id(
+            id,
+            {**(chat_patch or {}), 'history': {'messages': history_messages, 'currentId': current_id}},
+            db=db,
+        )
+
+    async def _apply_marked_message_delta(  # noqa: C901
+        self,
+        session: AsyncSession,
+        row: Any,
+        delta_messages: dict[str, dict],
+        current_id: str | None,
+        base_updated_at: int | None,
+        *,
+        current_provided: bool = False,
+        chat_patch: dict | None = None,
+    ) -> ChatModel | None:
+        """Apply a delta to a marked chat: named fields only, rows stay truth.
+
+        ``skipped`` records every requested change this write refused and why, so
+        a delta that achieved nothing is reported instead of answering 200 as if
+        it had been saved.
+        """
+        skipped: dict[str, str] = {}
+        chat_id = row.id
+        owner_id = row.user_id
+        prefix = f'{chat_id}-'
+        result = await session.execute(select(ChatMessage).where(ChatMessage.chat_id == chat_id))
+        rows: dict[str, Any] = {
+            (orm_row.id[len(prefix) :] if orm_row.id.startswith(prefix) else orm_row.id): orm_row
+            for orm_row in result.scalars()
+        }
+
+        now = int(time.time())
+        newest_timestamp = max(
+            (_epoch_seconds(orm_row.created_at) for orm_row in rows.values()), default=0
+        )
+
+        # ── validate first ───────────────────────────────────────────────
+        # Nothing is written until the whole delta is representable, so one
+        # refused change cannot leave a half-applied save behind.
+        inserts: dict[str, dict] = {}
+        pending = {
+            message_id: payload
+            for message_id, payload in delta_messages.items()
+            if message_id not in rows
+        }
+        while pending:
+            progress = False
+            for message_id in list(pending):
+                payload = pending[message_id]
+                role = payload.get('role')
+                parent_id = payload.get('parentId', payload.get('parent_id'))
+                if role not in _DELTA_ROLES:
+                    log.info('delta %s: ignoring %s without a valid role', chat_id, message_id)
+                    skipped[message_id] = 'invalid_role'
+                    pending.pop(message_id)
+                    progress = True
+                    continue
+                if parent_id is not None and parent_id not in rows and parent_id not in inserts:
+                    if parent_id in pending:
+                        # its parent is in this delta and may still resolve
+                        continue
+                    log.warning('delta %s: dropping %s, parent is missing', chat_id, message_id)
+                    skipped[message_id] = 'missing_parent'
+                    pending.pop(message_id)
+                    progress = True
+                    continue
+                timestamp = _epoch_seconds(payload.get('timestamp') or now)
+                if timestamp < newest_timestamp:
+                    # A stale snapshot re-sends a deleted message with its old
+                    # timestamp; a real new message is newer than every row.
+                    log.info('delta %s: refusing stale insert of %s', chat_id, message_id)
+                    skipped[message_id] = 'stale'
+                    pending.pop(message_id)
+                    progress = True
+                    continue
+                data = {
+                    key: value for key, value in payload.items() if key not in _DELTA_INSERT_DENYLIST
+                }
+                data.update(
+                    id=message_id,
+                    parentId=parent_id,
+                    role=role,
+                    timestamp=timestamp,
+                    user_id=owner_id,
+                )
+                inserts[message_id] = data
+                pending.pop(message_id)
+                progress = True
+            if not progress:
+                for message_id in pending:
+                    log.warning('delta %s: dropping %s, parent is missing', chat_id, message_id)
+                    skipped[message_id] = 'missing_parent'
+                break
+
+        updates: dict[str, dict] = {}
+        for message_id, payload in delta_messages.items():
+            orm_row = rows.get(message_id)
+            if orm_row is None:
+                continue
+            message = ChatMessages.row_to_message(orm_row, message_id)
+            reason = self._delta_skip_reason(message, owner_id, payload, base_updated_at, orm_row.updated_at)
+            if reason is not None:
+                log.info('delta %s: skipping %s (%s)', chat_id, message_id, reason)
+                skipped[message_id] = reason
+                continue
+            patch = {
+                key: value for key, value in payload.items() if key not in _DELTA_UPDATE_DENYLIST
+            }
+            if 'parentId' in payload or 'parent_id' in payload:
+                parent_id = payload.get('parentId', payload.get('parent_id'))
+                if parent_id is not None and (
+                    not isinstance(parent_id, str) or (parent_id not in rows and parent_id not in inserts)
+                ):
+                    log.warning('delta %s: %s proposed a missing parent', chat_id, message_id)
+                    skipped[message_id] = 'invalid_parent'
+                    continue
+                patch['parentId'] = parent_id
+            if patch:
+                updates[message_id] = patch
+            # An empty patch is a true no-op (the payload named nothing this
+            # write owns); it is neither applied nor refused.
+
+        # Judge the reparent batch by the graph it would leave behind: several
+        # legitimate moves must not be refused for the links they started from,
+        # and moves that only close a cycle together must not slip through.
+        moved = [message_id for message_id, patch in updates.items() if 'parentId' in patch]
+        if moved:
+            cycle_at = self._first_cycle(rows, inserts, updates, moved)
+            if cycle_at is not None:
+                log.warning('delta %s: reparent batch closes a cycle at %s', chat_id, cycle_at)
+                skipped.setdefault(cycle_at, 'invalid_parent')
+
+        target_current = row.current_message_id
+        if current_provided:
+            if current_id is None:
+                if rows or inserts:
+                    # Clearing the pointer of a non-empty tree is not something
+                    # this write can represent; saying 200 would claim it was.
+                    log.warning('delta %s: cannot clear the pointer of a non-empty chat', chat_id)
+                    skipped.setdefault('currentId', 'cannot_clear')
+            elif current_id in rows or current_id in inserts:
+                target_current = current_id
+            else:
+                # A pointer to a message this chat does not have is a stale or
+                # foreign request, not a no-op: nothing it asked for can land.
+                log.warning('delta %s: unknown currentId %s', chat_id, current_id)
+                skipped.setdefault('currentId', 'unknown_current_id')
+
+        if skipped:
+            # Any refused actual change refuses the whole delta: the staged
+            # inserts/updates above are not written, and neither is chat_patch.
+            raise HTTPException(
+                status_code=409,
+                detail={'code': 'chat_message_delta_not_applied', 'skipped': skipped},
+            )
+
+        # ── write ────────────────────────────────────────────────────────
+        for message_id, data in inserts.items():
+            await ChatMessages.upsert_message(
+                message_id, chat_id, owner_id, self._clean_null_bytes(data), db=session
+            )
+        for message_id, patch in updates.items():
+            orm_row = rows.get(message_id)
+            message = ChatMessages.row_to_message(orm_row, message_id)
+            await ChatMessages.upsert_message(
+                message_id,
+                chat_id,
+                message.get('user_id') or owner_id,
+                self._clean_null_bytes(patch),
+                db=session,
+            )
+            await self._clear_delta_ext_keys(session, chat_id, message_id, patch)
+        changed = bool(inserts or updates)
+
+        if chat_patch:
+            # The non-message keys the request carried belong to the same save:
+            # write them here, in this transaction, so a refused delta cannot
+            # leave the metadata applied on its own.
+            allowed = {key: value for key, value in chat_patch.items() if key in MARKED_PATCH_KEYS}
+            dropped = set(chat_patch) - set(allowed)
+            if dropped:
+                log.warning('delta %s: ignoring non-patchable chat keys %s', chat_id, sorted(dropped))
+            if allowed:
+                await session.execute(
+                    update(Chat)
+                    .where(Chat.id == chat_id)
+                    .values(chat=_json_key_patch_expression(session.bind.dialect.name, allowed))
+                )
+                if 'title' in allowed:
+                    await session.execute(
+                        update(Chat)
+                        .where(Chat.id == chat_id)
+                        .values(title=self._clean_null_bytes(allowed['title']))
+                    )
+                changed = True
+
+        if changed or target_current != row.current_message_id:
+            await self._touch_marked_chat(session, chat_id, current_id=target_current)
+        # Release the write lock before re-reading the hydrated chat.
+        await session.commit()
+        chat_history_cache.invalidate(chat_id)
+        return await self.get_chat_by_id(chat_id)
+
+    @staticmethod
+    async def _clear_delta_ext_keys(
+        session: AsyncSession, chat_id: str, message_id: str, patch: dict
+    ) -> None:
+        """Drop extension keys a delta cleared.
+
+        ``upsert_message`` only adds to ``ext`` (``_ext_of`` skips ``None``), so
+        clearing a key that lives there — ``annotation``, ``originalContent``,
+        ``feedbackId`` — needs an explicit removal or the old value survives.
+        """
+        cleared = [
+            key
+            for key, value in patch.items()
+            if value is None and key not in _DELTA_COLUMN_KEYS
+        ]
+        if not cleared:
+            return
+        row = await session.get(ChatMessage, f'{chat_id}-{message_id}')
+        if row is None or not isinstance(row.ext, dict):
+            return
+        ext = {key: value for key, value in row.ext.items() if key not in cleared}
+        if 'info' in ext and isinstance(ext['info'], dict) and not ext['info']:
+            ext.pop('info')
+        row.ext = ext or None
+        flag_modified(row, 'ext')
+
+    @staticmethod
+    def _delta_skip_reason(
+        message: dict,
+        owner_id: str,
+        payload: dict,
+        base_updated_at: int | None,
+        row_updated_at: int | None,
+    ) -> str | None:
+        """Why this delta may not change one existing row, or None if it may."""
+        author = message.get('user_id')
+        if author and author != owner_id:
+            # Another participant's message is not this writer's to change.
+            return 'foreign_message'
+        if message.get('role') == 'assistant' and message.get('done') is False:
+            # Still generating: only the write that completes it may touch it.
+            return None if payload.get('done') is True else 'still_generating'
+        if base_updated_at is not None and (row_updated_at or 0) > base_updated_at:
+            # The row changed after the snapshot this delta was built from.
+            return 'conflict'
+        return None
+
+    def _delta_may_edit(
+        message: dict,
+        owner_id: str,
+        payload: dict,
+        base_updated_at: int | None,
+        row_updated_at: int | None,
+    ) -> bool:
+        """Whether this delta may change one existing row."""
+        return (
+            Chats._delta_skip_reason(message, owner_id, payload, base_updated_at, row_updated_at) is None
+        )
+
+    @staticmethod
+    def _first_cycle(
+        rows: dict[str, Any],
+        inserts: dict[str, dict],
+        updates: dict[str, dict],
+        affected: list[str],
+    ) -> str | None:
+        """The first affected node whose final link chain closes a cycle.
+
+        The link of a node is read lazily — this delta's move first, then an
+        insert, then the stored row — so a batch of moves is judged by the tree
+        it would leave behind while the work stays proportional to the links
+        actually touched, not to the size of the history.
+        """
+
+        def final_parent(node: str) -> str | None:
+            patch = updates.get(node)
+            if patch is not None and 'parentId' in patch:
+                return patch['parentId']
+            data = inserts.get(node)
+            if data is not None:
+                return data.get('parentId')
+            orm_row = rows.get(node)
+            return orm_row.parent_id if orm_row is not None else None
+
+        safe: set[str] = set()
+        for start in affected:
+            seen: set[str] = set()
+            node: str | None = start
+            while node is not None:
+                if node in safe:
+                    break
+                if node in seen:
+                    return start
+                seen.add(node)
+                node = final_parent(node)
+            safe.update(seen)
+        return None
+
     async def update_chat_variables_by_id(
         self,
         id: str,
@@ -869,18 +1624,38 @@ class ChatTable:
         db: AsyncSession | None = None,
         *,
         touch: bool = True,
+        load_chat: bool = True,
     ) -> ChatModel | None:
+        """Store ``variables``; ``load_chat=False`` never decodes the blob.
+
+        The turn path only needs the write to land, and loading the row as an
+        ORM entity would decode the whole embedded history (then decode it
+        again to build the model) to store one small column.
+        """
         try:
             async with get_async_db_context(db) as session:
+                values: dict[str, Any] = {'variables': variables if isinstance(variables, dict) else {}}
+                if touch:
+                    values['updated_at'] = int(time.time())
+
+                if not load_chat:
+                    result = await session.execute(update(Chat).where(Chat.id == id).values(**values))
+                    if not result.rowcount:
+                        return None
+                    await session.commit()
+                    chat_history_cache.invalidate(id)
+                    return None
+
                 chat_item = await session.get(Chat, id)
                 if chat_item is None:
                     return None
 
-                chat_item.variables = variables if isinstance(variables, dict) else {}
+                chat_item.variables = values['variables']
                 if touch:
-                    chat_item.updated_at = int(time.time())
+                    chat_item.updated_at = values['updated_at']
 
                 await session.commit()
+                chat_history_cache.invalidate(id)
                 return ChatModel.model_validate(chat_item)
         except Exception:
             return None
@@ -1156,6 +1931,213 @@ class ChatTable:
         except Exception as e:
             log.warning('Backfill failed for chat %s: %s', chat_id, e)
 
+    async def _messages_marked(self, id: str, db: AsyncSession | None = None) -> bool:
+        """Whether the chat's rows are verified complete (blob may be ignored).
+
+        Reads only the marker column, never the embedded history.
+        """
+        async with get_async_db_context(db) as session:
+            marker = (await session.execute(select(Chat.messages_normalized_at).filter_by(id=id))).scalar_one_or_none()
+        return marker is not None
+
+    @staticmethod
+    def completion_candidates(rows: dict, embedded: dict) -> dict:
+        """Backfill only messages whose absence is provable.
+
+        A blob-only message cannot be told apart from a deleted one by its id or
+        timestamp, so it is only written when an existing row points at it as a
+        parent (a real graph gap). Everything else is reported as a conflict by
+        ``message_store_conflict`` and the chat stays unmarked.
+
+        With no rows at all the chat is pure legacy: the blob is the only source,
+        so every message with a role is backfilled.
+        """
+        if not embedded:
+            return {}
+        if not rows:
+            return {
+                mid: message
+                for mid, message in embedded.items()
+                if isinstance(message, dict) and message.get('role')
+            }
+
+        referenced = {message.get('parentId') for message in rows.values() if message.get('parentId')}
+        return {
+            mid: message
+            for mid, message in embedded.items()
+            if isinstance(message, dict)
+            and message.get('role')
+            and mid not in rows
+            and mid in referenced
+        }
+
+    @staticmethod
+    def parent_chain_valid(messages: dict) -> bool:
+        """Every message must reach a root through existing parents (any depth).
+
+        Also rejects cycles, so a malformed blob cannot satisfy the check.
+        """
+        for message_id in messages:
+            seen: set[str] = set()
+            current = message_id
+            while current is not None:
+                if current in seen:
+                    return False
+                seen.add(current)
+                message = messages.get(current)
+                if not isinstance(message, dict):
+                    return False
+                current = message.get('parentId')
+        return True
+
+    @classmethod
+    def message_store_conflict(
+        cls, rows: dict, embedded: dict, current_id: str | None
+    ) -> dict | None:
+        """Why a chat cannot be marked complete, or ``None`` when it can.
+
+        ``ambiguous`` maps a blob-only message id to the message: it has a valid
+        shape and a resolvable parent, but no row references it and no timestamp
+        can prove it was deleted. ``invalid_pointer``/``broken_chain`` name the
+        structural failures that make the graph unusable.
+        """
+        merged = {
+            mid: message for mid, message in embedded.items() if isinstance(message, dict) and mid not in rows
+        }
+        merged.update(rows)
+        if not merged:
+            return {'empty': True}
+
+        referenced = {message.get('parentId') for message in rows.values() if message.get('parentId')}
+        ambiguous = {
+            mid: message
+            for mid, message in merged.items()
+            if mid not in rows
+            and message.get('role')
+            and (message.get('parentId') is None or message.get('parentId') in merged)
+            and (not rows or mid not in referenced)
+        }
+        conflict: dict = {}
+        if ambiguous:
+            conflict['ambiguous'] = sorted(ambiguous)
+        if not cls.parent_chain_valid(merged):
+            conflict['broken_chain'] = True
+        if not current_id or current_id not in merged:
+            conflict['invalid_pointer'] = current_id
+        return conflict or None
+
+    @classmethod
+    def message_storage_state(cls, rows: dict | None, marked: bool) -> str:
+        """Classify a chat's message storage.
+
+        ``normalized``  rows exist, every parent link resolves inside them and
+                        the chat is marked; rows alone are authoritative.
+        ``partial``     rows exist but the graph has gaps or the chat is
+                        unmarked (interrupted dual write / half migration);
+                        both sources are read, rows win.
+        ``legacy``      no rows; the embedded JSON is the only source.
+        """
+        if not rows:
+            return 'legacy'
+        if not marked or cls.get_unresolved_parent_ids(rows):
+            return 'partial'
+        return 'normalized'
+
+    async def normalize_chat_messages(self, id: str, db: AsyncSession | None = None) -> str | None:  # noqa: C901
+        """Complete the ``chat_message`` rows for one chat, in its own transaction.
+
+        A chat already marked ``messages_normalized_at`` is a pure no-op: the
+        marker means the rows were verified complete, so the embedded history is
+        neither decoded nor trusted and no row is written.
+
+        For an unmarked chat the pass is idempotent and safe to retry, but it is
+        deliberately conservative because a blob-only message cannot be told
+        apart from a deleted one:
+
+        - a chat with no rows is pure legacy; every message with a role is
+          backfilled, since the blob is then the only source;
+        - a chat with rows only backfills a blob-only message that a row points
+          at as its parent — a provable graph gap;
+        - any other blob-only node that still looks structurally valid is an
+          ambiguity: the chat stays unmarked and the conflict is reported, so a
+          deleted message is never resurrected and a live sibling is never
+          silently dropped;
+        - the marker is set only when the final message set is a valid graph
+          (any depth to a root, no cycles) with a current pointer inside it.
+
+        Returns ``'normalized'``, ``'partial'`` or ``'legacy'``, or ``None`` if
+        the chat is gone. The conflict detail is logged for the caller to report.
+        """
+        async with self._chat_transaction(id) as (session, chat_item):
+            if chat_item is None:
+                return None
+
+            # A marked chat never reads the embedded history again.
+            if chat_item.messages_normalized_at is not None:
+                return 'normalized'
+
+            chat_blob = chat_item.chat or {}
+            history = chat_blob.get('history') if isinstance(chat_blob.get('history'), dict) else {}
+            embedded = history.get('messages') if isinstance(history.get('messages'), dict) else {}
+            if not embedded and isinstance(chat_blob.get('messages'), list):
+                embedded = {
+                    message.get('id'): message
+                    for message in chat_blob['messages']
+                    if isinstance(message, dict) and message.get('id')
+                }
+
+            existing = await ChatMessages.get_messages_map_by_chat_id(id, db=session) or {}
+
+            if not existing and embedded:
+                # Pure legacy: the blob is the only source, but a broken graph
+                # must stay legacy rather than become rows that look normalized.
+                legacy_pointer = chat_item.current_message_id or history.get('currentId')
+                if not self.parent_chain_valid(embedded) or (
+                    legacy_pointer and legacy_pointer not in embedded
+                ):
+                    log.warning('Chat %s stays legacy: blob graph is not a valid tree', id)
+                    chat_item.messages_normalized_at = None
+                    return 'legacy'
+
+            # Only fill what is provably missing; never overwrite a normalized
+            # row and never resurrect a message the rows already dropped.
+            missing = self.completion_candidates(existing, embedded)
+            if missing:
+                await ChatMessages.upsert_messages(id, chat_item.user_id, missing, db=session)
+            # A row and the blob may both know a message id; extension keys that
+            # only the blob carries (info.customField, fork metadata) are kept,
+            # while every real column stays authoritative.
+            shared = {mid: message for mid, message in embedded.items() if mid in existing}
+            if shared:
+                await ChatMessages.merge_missing_ext(id, shared, db=session)
+            if missing or shared:
+                existing = await ChatMessages.get_messages_map_by_chat_id(id, db=session) or {}
+
+            current_id = chat_item.current_message_id or history.get('currentId')
+            if not current_id and existing:
+                current_id = next(iter(existing))
+
+            conflict = self.message_store_conflict(existing, embedded, current_id)
+            if conflict is not None:
+                if conflict.get('empty'):
+                    # A genuinely empty chat has nothing to preserve.
+                    chat_item.messages_normalized_at = int(time.time())
+                    return 'normalized'
+                log.warning(
+                    'Chat %s stays unnormalized: %s',
+                    id,
+                    ', '.join(f'{key}={value}' for key, value in sorted(conflict.items())),
+                )
+                chat_item.messages_normalized_at = None
+                return 'partial' if existing else 'legacy'
+
+            if not chat_item.current_message_id:
+                # The pointer is part of the switch: without it a hydrated read
+                # would have no leaf to walk from.
+                chat_item.current_message_id = current_id
+            chat_item.messages_normalized_at = int(time.time())
+            return 'normalized'
+
     async def get_messages_map_by_chat_id(self, id: str) -> dict | None:
         """Message map for walking history (see ``get_message_list``).
 
@@ -1165,34 +2147,48 @@ class ChatTable:
         failures), missing messages are merged from the legacy history
         and backfilled so future requests self-heal.
         """
-        # Fast path: build from normalized chat_message rows.
-        messages_map = await ChatMessages.get_messages_map_by_chat_id(id)
+        # Rows first. The marker is read without the blob because a marked chat
+        # never needs its embedded history again — not even when the rows are
+        # gone (every message deleted), where the answer is an empty map rather
+        # than the stale blob.
+        messages_map, marker = await ChatMessages.get_messages_map_and_marker(id)
+
+        if marker is not None:
+            return messages_map or {}
 
         if messages_map is not None:
-            unresolved_ids = self.get_unresolved_parent_ids(messages_map)
-            if not unresolved_ids:
+
+            # Unmarked or gapped: both sources are read, rows win, and the
+            # missing links are completed so the next read is row-only.
+            chat = await self.get_chat_by_id(id)
+            if chat is None:
                 return messages_map
 
-            # Graph has gaps — enrich from the legacy embedded history.
-            log.info(
-                'Chat %s: %d unresolved parent reference(s) in chat_message — enriching from legacy history',
-                id,
-                len(unresolved_ids),
-            )
-            chat = await self.get_chat_by_id(id)
-            if chat:
-                history_messages = chat.chat.get('history', {}).get('messages', {}) or {}
-                missing_messages = {
-                    message_id: history_messages[message_id]
-                    for message_id in unresolved_ids
-                    if message_id in history_messages
+            history_messages = chat.chat.get('history', {}).get('messages', {}) or {}
+            if not history_messages and isinstance(chat.chat.get('messages'), list):
+                history_messages = {
+                    message.get('id'): message
+                    for message in chat.chat['messages']
+                    if isinstance(message, dict) and message.get('id')
                 }
 
-                if missing_messages:
-                    messages_map.update(missing_messages)
-
-                    # Backfill so future requests use the fast path.
-                    await self.backfill_messages_by_chat_id(id, chat.user_id, missing_messages)
+            # Rows are authoritative: only fill ids the rows do not have. The
+            # merged map is re-linked so a blob-only branch node stays attached
+            # to its parent instead of being cut off by the row-derived graph.
+            blob_only = {
+                message_id: message
+                for message_id, message in history_messages.items()
+                if message_id not in messages_map and isinstance(message, dict)
+            }
+            if blob_only:
+                rows_only = {mid: message for mid, message in messages_map.items() if mid not in blob_only}
+                messages_map = self.merge_partial_messages(messages_map, blob_only)
+                # Backfill only what is provable. Writing an ambiguous blob-only
+                # node back as a row would turn a possibly-deleted message into
+                # a live one, and would let a later pass mark the chat complete.
+                provable = self.completion_candidates(rows_only, blob_only)
+                if provable:
+                    await self.backfill_messages_by_chat_id(id, chat.user_id, provable)
 
             return messages_map
 
@@ -1213,6 +2209,11 @@ class ChatTable:
         messages_map = await ChatMessages.get_messages_map_by_chat_id(id)
         if messages_map and message_id in messages_map:
             return messages_map[message_id]
+
+        # A marked chat's rows are complete: a message absent from them was
+        # deleted, so the embedded copy must not be read back.
+        if await self._messages_marked(id):
+            return None
 
         # Messages the frontend saved straight into the chat blob have no chat_message row yet.
         async with get_async_db_context() as session:
@@ -1242,6 +2243,11 @@ class ChatTable:
         if metadata_row is not None:
             return metadata_row[0]
 
+        # A marked chat's rows are complete: a missing row means the message is
+        # gone, not that its metadata lives in the embedded history.
+        if await self._messages_marked(chat_id):
+            return None
+
         chat = await self.get_chat_by_id(chat_id)
         if chat is None:
             return None
@@ -1249,11 +2255,161 @@ class ChatTable:
         message = chat.chat.get('history', {}).get('messages', {}).get(message_id, {})
         return message.get(metadata_key)
 
-    async def insert_chat_turn(self, chat_id, user, user_message, message_ids):
+    async def _insert_marked_chat_turn(  # noqa: C901
+        self,
+        session,
+        row,
+        user,
+        user_message,
+        message_ids,
+        chat_files=None,
+        chat_fields=None,
+        chat_variables=None,
+    ):
+        """Start a turn on a marked chat using rows only.
+
+        Matches the legacy validations (duplicate ids, an already-used reply,
+        foreign messages, a missing parent) against the normalized rows instead
+        of the embedded history, then writes the new messages and the current
+        pointer in the caller's transaction.
+        """
         from fastapi import HTTPException
 
-        if not await self.get_accessible_chat_by_id(chat_id, user, permission='write'):
+        chat_id = row.id
+        user_message_id = user_message.get('id') if user_message else None
+        assistant_ids = [entry.get('message_id') for entry in message_ids]
+        ids = [user_message_id, *assistant_ids] if user_message else assistant_ids
+        if not all(isinstance(mid, str) and mid for mid in ids) or len(set(ids)) != len(ids):
+            raise HTTPException(409, 'Message already exists or has an invalid ID.')
+
+        parent_id = user_message.get('parentId') if user_message else None
+        # One read for every id the turn validates (user message, parent, replies).
+        existing = await ChatMessages.get_messages_map_by_ids(
+            chat_id, [mid for mid in (user_message_id, parent_id, *assistant_ids) if mid], db=session
+        )
+
+        if user_message:
+            current = existing.get(user_message_id)
+            if current and (current.get('role') != 'user' or (current.get('user_id') or row.user_id) != user.id):
+                raise HTTPException(403, 'You can only regenerate your own messages.')
+            if current:
+                parent_id = current.get('parentId')
+            if parent_id is not None and parent_id not in existing:
+                raise HTTPException(409, 'Parent message no longer exists.')
+
+        for mid in assistant_ids:
+            existing_reply = existing.get(mid)
+            if existing_reply and (
+                existing_reply.get('role') != 'assistant'
+                or existing_reply.get('done')
+                or existing_reply.get('content')
+                or existing_reply.get('output')
+                or (existing_reply.get('user_id') or row.user_id) != user.id
+                or (user_message and existing_reply.get('parentId') != user_message_id)
+            ):
+                raise HTTPException(409, 'Message already exists or has an invalid ID.')
+
+        turn: dict[str, dict] = {}
+        now = int(time.time())
+        if user_message:
+            current = existing.get(user_message_id)
+            message = dict(current or user_message)
+            if current is None:
+                message.update(
+                    id=user_message_id,
+                    parentId=parent_id,
+                    role='user',
+                    timestamp=now,
+                    user_id=user.id,
+                    user={'id': user.id, 'name': user.name},
+                )
+            elif 'models' in user_message:
+                message = {**current, 'models': user_message['models']}
+            await ChatMessages.upsert_message(
+                user_message_id, chat_id, user.id, self._clean_null_bytes(message), db=session
+            )
+            turn[user_message_id] = message
+
+        for entry in message_ids:
+            mid = entry['message_id']
+            message = {
+                'id': mid,
+                'parentId': user_message_id,
+                'childrenIds': [],
+                'role': 'assistant',
+                'content': '',
+                'done': False,
+                'model': entry['model_id'],
+                'modelIdx': entry.get('modelIdx'),
+                'timestamp': now,
+                'user_id': user.id,
+            }
+            await ChatMessages.upsert_message(mid, chat_id, user.id, message, db=session)
+            turn[mid] = message
+
+        children = await ChatMessages.get_children_ids_by_parents(
+            chat_id, [mid for mid in (user_message_id, parent_id) if mid], db=session
+        )
+        for mid, message in turn.items():
+            message['childrenIds'] = children.get(mid, [])
+        # The reply rows are the turn's, so the pointer is the last one (the
+        # legacy history path ends on the last upserted message id).
+        current_id = assistant_ids[-1] if assistant_ids else user_message_id
+        extra: dict[str, Any] = {}
+        patch = {key: value for key, value in (chat_fields or {}).items() if key in MARKED_PATCH_KEYS}
+        if patch:
+            extra['chat'] = _json_key_patch_expression(session.bind.dialect.name, patch)
+            if 'title' in patch:
+                extra['title'] = self._clean_null_bytes(patch['title'])
+        if chat_variables is not None:
+            extra['variables'] = chat_variables if isinstance(chat_variables, dict) else {}
+        await self._touch_marked_chat(session, chat_id, current_id=current_id, extra=extra)
+        if chat_files:
+            await self._insert_chat_files(session, chat_id, chat_files, user.id)
+        await session.flush()
+
+        await session.commit()
+        chat_history_cache.invalidate(chat_id)
+        if parent_id and parent_id in existing:
+            parent = dict(existing[parent_id])
+            parent['childrenIds'] = children.get(parent_id, [])
+            turn[parent_id] = parent
+        return {'messages': turn, 'currentId': current_id}
+
+    async def insert_chat_turn(  # noqa: C901
+        self,
+        chat_id,
+        user,
+        user_message,
+        message_ids,
+        chat_files=None,
+        chat_fields=None,
+        chat_variables=None,
+    ):
+        from fastapi import HTTPException
+
+        scalars = await self._chat_scalars(chat_id)
+        if scalars is not None and scalars.messages_normalized_at is not None:
+            # Marked chat: decide access from scalars so the turn start does not
+            # deserialize the embedded history.
+            if not await self._can_write_marked_chat(chat_id, user, row=scalars):
+                raise HTTPException(403, 'Chat continuation is not allowed.')
+        elif not await self.get_accessible_chat_by_id(chat_id, user, permission='write'):
             raise HTTPException(403, 'Chat continuation is not allowed.')
+        async with self._marked_chat_transaction(chat_id) as (db, row):
+            if row is None:
+                raise HTTPException(404, 'Chat not found.')
+            if row.messages_normalized_at is not None:
+                return await self._insert_marked_chat_turn(
+                    db,
+                    row,
+                    user,
+                    user_message,
+                    message_ids,
+                    chat_files,
+                    chat_fields=chat_fields,
+                    chat_variables=chat_variables,
+                )
         async with self._chat_transaction(chat_id) as (db, chat):
             if not chat:
                 raise HTTPException(404, 'Chat not found.')
@@ -1325,18 +2481,30 @@ class ChatTable:
                         'user_id': user.id,
                     },
                 )
-            chat.chat = {**(chat.chat or {}), 'history': history}
+            # Unmarked: the same keys merge into the blob inside this
+            # transaction, exactly as a separate metadata save would have.
+            chat.chat = {**(chat.chat or {}), **(chat_fields or {}), 'history': history}
+            if chat_variables is not None:
+                chat.variables = chat_variables if isinstance(chat_variables, dict) else {}
             flag_modified(chat, 'chat')
             chat.current_message_id = history['currentId']
             chat.updated_at = int(time.time())
             for mid, message in turn.items():
                 await ChatMessages.upsert_message(mid, chat_id, user.id, message, db=db)
+            if chat_files:
+                await self._insert_chat_files(db, chat_id, chat_files, user.id)
             if parent_id:
                 turn[parent_id] = history['messages'][parent_id]
             return {'messages': turn, 'currentId': history['currentId']}
 
-    async def upsert_message_to_chat_by_id_and_message_id(
-        self, id: str, message_id: str, message: dict, *, touch: bool = True
+    async def upsert_message_to_chat_by_id_and_message_id(  # noqa: C901
+        self,
+        id: str,
+        message_id: str,
+        message: dict,
+        *,
+        touch: bool = True,
+        load_chat: bool = False,
     ) -> ChatModel | None:
         if not message.get('content'):
             output_text = get_output_text(message.get('output'))
@@ -1347,6 +2515,46 @@ class ChatTable:
         message_id = self._clean_null_bytes(message_id)
 
         try:
+            async with self._marked_chat_transaction(id) as (session, row):
+                if row is None:
+                    return None
+
+                if row.messages_normalized_at is not None:
+                    # Marked chat: incremental row write only. ``chat.chat`` is
+                    # neither loaded nor rewritten; the pointer is a scalar.
+                    existing = await ChatMessages.get_message_by_id(f'{id}-{message_id}', db=session)
+                    await ChatMessages.upsert_message(
+                        message_id, id, message.get('user_id') or row.user_id, message, db=session
+                    )
+                    current_id = row.current_message_id or message_id
+                    if existing is None:
+                        # A brand-new message becomes the current leaf, matching
+                        # the legacy ``upsert_message_to_history`` behaviour.
+                        current_id = message_id
+                    if touch:
+                        await self._touch_marked_chat(session, id, current_id=current_id)
+                    elif existing is None:
+                        await session.execute(
+                            update(Chat).where(Chat.id == id).values(current_message_id=current_id)
+                        )
+                    await session.commit()
+                    chat_history_cache.invalidate(id)
+                    if load_chat:
+                        return await self.get_chat_by_id(id)
+                    # Most callers only use user_id / the current pointer. Return
+                    # a scalars-only model so they do not pay for re-reading the
+                    # embedded history; `load_chat=True` returns the full chat.
+                    return ChatModel(
+                        id=row.id,
+                        user_id=row.user_id,
+                        title=row.title,
+                        chat={},
+                        created_at=row.created_at or 0,
+                        updated_at=int(time.time()),
+                        current_message_id=current_id,
+                        messages_normalized_at=row.messages_normalized_at,
+                    )
+
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
                     return None
@@ -1369,13 +2577,69 @@ class ChatTable:
                     chat_item.updated_at = int(time.time())
 
                 updated_chat = ChatModel.model_validate(chat_item)
+                chat_history_cache.invalidate(id)
 
-            return updated_chat
+            return await self.hydrate_normalized_history(updated_chat)
         except Exception:
             return None
 
+    async def _delete_marked_message(self, session, row, message_id: str) -> ChatModel | None:
+        """Delete one branch node and its direct children, rows only."""
+        chat_id = row.id
+        target = await ChatMessages.get_message_by_id(f'{chat_id}-{message_id}', db=session)
+        if target is None:
+            return None
+
+        parent_id = target.parent_id
+        child_ids = (await ChatMessages.get_children_ids_by_parents(chat_id, [message_id], db=session)).get(
+            message_id, []
+        )
+        grandchild_ids = (
+            await ChatMessages.get_children_ids_by_parents(chat_id, child_ids, db=session)
+        ) if child_ids else {}
+        # Deleting a node removes it and its children; grandchildren move up.
+        deleted_ids = {message_id, *child_ids}
+        await ChatMessages.delete_message_ids_by_chat_id(chat_id, deleted_ids, db=session)
+        for child_id in child_ids:
+            for grandchild_id in grandchild_ids.get(child_id, []):
+                await session.execute(
+                    update(ChatMessage)
+                    .where(ChatMessage.id == f'{chat_id}-{grandchild_id}')
+                    .values(parent_id=parent_id)
+                )
+
+        # The pointer follows the surviving branch: parent, then its last child.
+        current_id = parent_id
+        if current_id is None:
+            roots = await session.execute(
+                select(ChatMessage.id)
+                .where(ChatMessage.chat_id == chat_id, ChatMessage.parent_id.is_(None))
+                .order_by(ChatMessage.created_at.asc())
+            )
+            root_ids = [row_id[len(chat_id) + 1 :] for (row_id,) in roots.all()]
+            current_id = root_ids[0] if root_ids else None
+        seen: set[str] = set()
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            children = (await ChatMessages.get_children_ids_by_parents(chat_id, [current_id], db=session)).get(
+                current_id, []
+            )
+            if not children:
+                break
+            current_id = children[-1]
+
+        await self._touch_marked_chat(session, chat_id, current_id=current_id)
+        await session.commit()
+        return await self.get_chat_by_id(chat_id)
+
     async def delete_message_from_chat_by_id_and_message_id(self, id: str, message_id: str) -> ChatModel | None:
         try:
+            async with self._marked_chat_transaction(id) as (session, row):
+                if row is None:
+                    return None
+                if row.messages_normalized_at is not None:
+                    return await self._delete_marked_message(session, row, message_id)
+
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
                     return None
@@ -1419,6 +2683,35 @@ class ChatTable:
     ) -> ChatModel | None:
         try:
             status = self._clean_null_bytes(status)
+            async with self._marked_chat_transaction(id) as (session, row):
+                if row is None:
+                    return None
+                if row.messages_normalized_at is not None:
+                    # Marked chat: append to the row's status history only.
+                    message = await ChatMessages.get_message_by_id(f'{id}-{message_id}', db=session)
+                    if message is None:
+                        return None
+                    history = list(message.status_history or [])
+                    history.append(status)
+                    await ChatMessages.upsert_message(
+                        message_id,
+                        id,
+                        message.user_id or row.user_id,
+                        {'statusHistory': history},
+                        db=session,
+                    )
+                    await session.commit()
+                    return ChatModel(
+                        id=row.id,
+                        user_id=row.user_id,
+                        title=row.title,
+                        chat={},
+                        created_at=row.created_at or 0,
+                        updated_at=int(time.time()),
+                        current_message_id=row.current_message_id,
+                        messages_normalized_at=row.messages_normalized_at,
+                    )
+
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
                     return None
@@ -1449,6 +2742,26 @@ class ChatTable:
     async def add_message_files_by_id_and_message_id(
         self, id: str, message_id: str, files: list[dict]
     ) -> list[dict] | None:
+        async with self._marked_chat_transaction(id) as (session, row):
+            if row is None:
+                return None
+            if row.messages_normalized_at is not None:
+                # Marked chat: append to the row's files only.
+                message = await ChatMessages.get_message_by_id(f'{id}-{message_id}', db=session)
+                if message is None:
+                    return None
+                message_files = list(message.files or []) + files
+                await ChatMessages.upsert_message(
+                    message_id,
+                    id,
+                    message.user_id or row.user_id,
+                    {'files': self._clean_null_bytes(message_files)},
+                    db=session,
+                )
+                await self._touch_marked_chat(session, id)
+                await session.commit()
+                return message_files
+
         async with self._chat_transaction(id) as (session, chat_item):
             if chat_item is None:
                 return None
@@ -1860,6 +3173,128 @@ class ChatTable:
             }
 
     # retrieve conversation
+    @staticmethod
+    def merge_partial_messages(rows: dict, blob_messages: dict) -> dict:
+        """Merge row messages with blob-only ones, keeping the branch graph whole.
+
+        Rows win per message id. A blob-only message (a branch node that has no
+        row yet, e.g. a frontend write or a branch awaiting backfill) is kept
+        *and* re-linked into its parent's ``childrenIds`` — the row-derived map
+        only knows row children, so merging without re-linking would silently
+        cut a live branch off its parent.
+        """
+        merged = {
+            message_id: message
+            for message_id, message in blob_messages.items()
+            if isinstance(message, dict) and message_id not in rows
+        }
+        merged.update(rows)
+
+        # Re-link every child that is present in the merged set, in a stable
+        # order: existing row-derived children first, then recovered ones.
+        for message_id, message in merged.items():
+            parent_id = message.get('parentId')
+            if not parent_id or parent_id not in merged:
+                continue
+            parent = merged[parent_id]
+            children = parent.get('childrenIds')
+            children = list(children) if isinstance(children, list) else []
+            children = [child for child in children if child in merged]
+            if message_id not in children:
+                children.append(message_id)
+            parent['childrenIds'] = children
+
+        for message in merged.values():
+            children = message.get('childrenIds')
+            message['childrenIds'] = (
+                [child for child in children if child in merged] if isinstance(children, list) else []
+            )
+        return merged
+
+    async def snapshot_chat_dict(self, chat_row, db: AsyncSession | None = None) -> dict:
+        """The chat dict to persist into a share snapshot.
+
+        A marked chat's rows are authoritative, so the snapshot is built from
+        them; an unmarked chat keeps its embedded blob unchanged.
+        """
+        blob = dict(chat_row.chat or {})
+        rows = await ChatMessages.get_messages_map_by_chat_id(chat_row.id, db=db)
+        marked = getattr(chat_row, 'messages_normalized_at', None) is not None
+
+        if rows is None and not marked:
+            return blob
+
+        data = dict(blob)
+        history = dict(data.get('history') or {})
+        if marked:
+            # Rows alone, even when empty (all messages deleted): the snapshot
+            # must not carry the stale blob.
+            history['messages'] = rows or {}
+        else:
+            # Partial chat: rows win per id, blob-only branch nodes are kept and
+            # stay linked to their parent.
+            history['messages'] = self.merge_partial_messages(rows or {}, history.get('messages') or {})
+        current_id = getattr(chat_row, 'current_message_id', None) or history.get('currentId')
+        if current_id:
+            history['currentId'] = current_id
+        if isinstance(data.get('messages'), list):
+            data['messages'] = [rows[mid] for mid in sorted(rows or {})]
+        data['history'] = history
+        return data
+
+    async def hydrate_normalized_history(self, chat: ChatModel) -> ChatModel:
+        """Serve history from the rows, which are authoritative.
+
+        A marked chat is served from its rows alone: the blob's
+        ``history.messages`` may be stale or hold deleted messages. A chat that
+        has rows but is not marked yet is merged — rows win per id, blob-only
+        ids are kept — so a partial dual write still reads correctly.
+        Chats with no rows at all keep their embedded history untouched.
+        """
+        version = chat_history_cache.version_of(chat)
+        rows = chat_history_cache.get(chat.id, version)
+        if rows is None:
+            rows = await ChatMessages.get_messages_map_by_chat_id(chat.id)
+            # Only a successful read is cached: ``None`` means "no rows", which
+            # for an unmarked chat still falls back to the blob below.
+            if rows is not None:
+                chat_history_cache.put(chat.id, version, rows)
+
+        if chat.messages_normalized_at is not None:
+            # Marked: rows alone, even when there are none. A chat whose messages
+            # were all deleted must read as an empty history with an empty
+            # pointer, never as the old blob.
+            rows = rows or {}
+            data = dict(chat.chat or {})
+            history = dict(data.get('history') or {})
+            history['messages'] = rows
+            # An empty row set means no current message: the pointer served must
+            # be an empty one, not a dangling id left in chat.current_message_id.
+            current_id = chat.current_message_id if rows else None
+            if current_id is not None and current_id not in rows:
+                current_id = None
+            history['currentId'] = current_id
+            chat.current_message_id = current_id
+            if isinstance(data.get('messages'), list):
+                data['messages'] = [rows[mid] for mid in sorted(rows)]
+            data['history'] = history
+            chat.chat = data
+            return chat
+
+        if rows is None:
+            return chat
+
+        if chat.messages_normalized_at is None:
+            data = dict(chat.chat or {})
+            history = dict(data.get('history') or {})
+            # Rows win per id; blob-only ids (frontend writes, legacy branches)
+            # are still served and stay linked to their parent.
+            history['messages'] = self.merge_partial_messages(rows, history.get('messages') or {})
+            data['history'] = history
+            chat.chat = data
+            return chat
+
+
     async def get_chat_by_id(
         self,
         id: str,
@@ -1874,6 +3309,14 @@ class ChatTable:
 
                 model = ChatModel.model_validate(chat_item)
                 model.chat = self._clean_null_bytes(model.chat)
+                # A marked chat is served from the rows even when they are empty;
+                # only an unmarked chat with no rows falls through to the blob.
+                if model.messages_normalized_at is not None:
+                    return await self.hydrate_normalized_history(model)
+
+                hydrated = await self.hydrate_normalized_history(model)
+                if hydrated.chat.get('history', {}).get('messages'):
+                    return hydrated
                 self._repair_chat_current_id(model.chat)
                 return model
 
@@ -1913,6 +3356,14 @@ class ChatTable:
 
                 model = ChatModel.model_validate(chat)
                 model.chat = self._clean_null_bytes(model.chat)
+                # A marked chat is served from the rows even when they are empty;
+                # only an unmarked chat with no rows falls through to the blob.
+                if model.messages_normalized_at is not None:
+                    return await self.hydrate_normalized_history(model)
+
+                hydrated = await self.hydrate_normalized_history(model)
+                if hydrated.chat.get('history', {}).get('messages'):
+                    return hydrated
                 self._repair_chat_current_id(model.chat)
                 return model
 
@@ -2433,6 +3884,41 @@ class ChatTable:
                 for chat in all_chats
             ]
 
+    @staticmethod
+    async def _participant_ids_from_rows(chat_ids: list[str], dialect: str, session) -> list[tuple[str, str]]:
+        """Distinct user-message authors of the given chats, from their rows."""
+        if dialect == 'sqlite':
+            query = text("""
+                SELECT DISTINCT m.chat_id AS chat_id,
+                       COALESCE(
+                           NULLIF(trim(m.user_id), ''),
+                           CASE WHEN json_type(m.ext, '$.user.id') = 'text'
+                                THEN NULLIF(trim(json_extract(m.ext, '$.user.id')), '') END,
+                           NULLIF(trim(c.user_id), '')
+                       ) AS author_id
+                FROM chat_message AS m JOIN chat AS c ON c.id = m.chat_id
+                WHERE m.chat_id IN :chat_ids AND m.role = 'user'
+                ORDER BY m.chat_id, author_id
+            """)
+        elif dialect == 'postgresql':
+            query = text("""
+                SELECT DISTINCT m.chat_id AS chat_id,
+                       COALESCE(
+                           NULLIF(trim(m.user_id), ''),
+                           NULLIF(trim(m.ext#>>'{user,id}'), ''),
+                           NULLIF(trim(c.user_id), '')
+                       ) AS author_id
+                FROM chat_message AS m JOIN chat AS c ON c.id = m.chat_id
+                WHERE m.chat_id IN :chat_ids AND m.role = 'user'
+                ORDER BY m.chat_id, author_id
+            """)
+        else:
+            raise NotImplementedError(f'Unsupported dialect: {dialect}')
+
+        query = query.bindparams(bindparam('chat_ids', expanding=True))
+        rows = (await session.execute(query, {'chat_ids': chat_ids})).all()
+        return [(chat_id, author_id) for chat_id, author_id in rows if author_id]
+
     async def get_participant_ids_by_chat_ids(
         self, chat_ids: list[str], db: AsyncSession | None = None
     ) -> dict[str, list[str]]:
@@ -2442,6 +3928,31 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             dialect = session.bind.dialect.name
+
+            # A marked chat's rows are authoritative: its participants come from
+            # the rows, so a participant added after the switch is seen and a
+            # deleted message's author is not. An unmarked chat still reads the
+            # embedded history, which is then the only complete source.
+            marked_ids = set(
+                (
+                    await session.execute(
+                        select(Chat.id).where(
+                            Chat.id.in_(chat_ids), Chat.messages_normalized_at.isnot(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            chat_ids = [chat_id for chat_id in chat_ids if chat_id not in marked_ids]
+            if marked_ids:
+                for chat_id, author_id in await self._participant_ids_from_rows(
+                    sorted(marked_ids), dialect, session
+                ):
+                    participants[chat_id].append(author_id)
+            if not chat_ids:
+                return participants
+
             # An empty history object is authoritative, including after message deletion.
             if dialect == 'sqlite':
                 messages = """
@@ -2846,6 +4357,69 @@ class ChatTable:
         except Exception:
             return False
 
+    async def _chat_file_rows(
+        self,
+        session: AsyncSession,
+        chat_id: str,
+        entries: list[tuple[str | None, str]],
+        user_id: str,
+    ) -> list[ChatFileModel]:
+        """Resolve chat_file rows for a chat write, without committing.
+
+        Skips empty/duplicate ids, ids already linked to the chat, and files the
+        caller cannot read (blocks forging a chat_file row to another user's file).
+        """
+        if not entries:
+            return []
+
+        # Only link files the caller can read.
+        from open_webui.models.files import Files
+        from open_webui.models.users import Users
+        from open_webui.utils.access_control.files import can_access_file_row
+
+        result = await session.execute(select(ChatFile.file_id).filter_by(chat_id=chat_id))
+        chat_file_ids = set(result.scalars().all())
+
+        user = await Users.get_user_by_id(user_id, db=session)
+        now = int(time.time())
+        selected: set[str] = set()
+        chat_files: list[ChatFileModel] = []
+        for message_id, file_id in entries:
+            if not file_id or file_id in chat_file_ids or file_id in selected:
+                continue
+            file = await Files.get_file_by_id(file_id, db=session)
+            if not file:
+                continue
+            if user and await can_access_file_row(file, user, 'read', db=session):
+                selected.add(file_id)
+                chat_files.append(
+                    ChatFileModel(
+                        id=str(uuid.uuid4()),
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        file_id=file_id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        return chat_files
+
+    async def _insert_chat_files(
+        self,
+        session: AsyncSession,
+        chat_id: str,
+        entries: list[tuple[str | None, str]],
+        user_id: str,
+    ) -> list[ChatFileModel]:
+        """Link attachments in the caller's unit of work; flush, never commit."""
+        chat_files = await self._chat_file_rows(session, chat_id, entries, user_id)
+        if not chat_files:
+            return []
+        session.add_all([ChatFile(**chat_file.model_dump()) for chat_file in chat_files])
+        await session.flush()
+        return chat_files
+
     async def insert_chat_files(
         self,
         chat_id: str,
@@ -2857,55 +4431,24 @@ class ChatTable:
         if not file_ids:
             return None
 
-        async with get_async_db_context(db) as session:
-            result = await session.execute(select(ChatFile.file_id).filter_by(chat_id=chat_id))
-            chat_file_ids = set(result.scalars().all())
-        # Remove duplicates and existing file_ids
-        file_ids = list({file_id for file_id in file_ids if file_id and file_id not in chat_file_ids})
-        if not file_ids:
-            return None
+        entries = [(message_id, file_id) for file_id in file_ids]
+        if db is not None:
+            # The caller owns this transaction: join it, never commit on our own
+            # and never hide a write failure from them.
+            chat_files = await self._insert_chat_files(db, chat_id, entries, user_id)
+            chat_history_cache.invalidate(chat_id)
+            return chat_files or None
 
-        # Only link files the caller can read; blocks forging a chat_file row to another user's file.
-        from open_webui.models.files import Files
-        from open_webui.models.users import Users
-        from open_webui.utils.access_control.files import can_access_file_row
-
-        user = await Users.get_user_by_id(user_id, db=db)
-        accessible_file_ids = []
-        for file_id in file_ids:
-            file = await Files.get_file_by_id(file_id, db=db)
-            if not file:
-                continue
-            if user and await can_access_file_row(file, user, 'read', db=db):
-                accessible_file_ids.append(file_id)
-        file_ids = accessible_file_ids
-        if not file_ids:
-            return None
-
+        # Standalone callers (image generation, tools) link on a best-effort basis:
+        # the attachment is a side record and must not fail their main write.
         try:
-            async with get_async_db_context(db) as session:
-                now = int(time.time())
-
-                chat_files = [
-                    ChatFileModel(
-                        id=str(uuid.uuid4()),
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        file_id=file_id,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    for file_id in file_ids
-                ]
-
-                results = [ChatFile(**chat_file.model_dump()) for chat_file in chat_files]
-
-                session.add_all(results)
+            async with get_async_db() as session:
+                chat_files = await self._insert_chat_files(session, chat_id, entries, user_id)
                 await session.commit()
-
-                return chat_files
-        except Exception:
+                chat_history_cache.invalidate(chat_id)
+                return chat_files or None
+        except Exception as e:
+            log.warning('Failed to link chat files for chat %s: %s', chat_id, e)
             return None
 
     async def get_chat_files_by_chat_id_and_message_id(

@@ -257,6 +257,11 @@ def _usage_token_count(usage: dict) -> int:
 
 
 async def get_chat_context_usage(chat: Any, model_id: str | None = None) -> dict | None:
+    # Disabled compaction has no usage to report, and the caller (GET chat)
+    # must not pay for the extra message-table read just to return None.
+    if not await Config.get('chat.context_compaction.enable', False):
+        return None
+
     chat_data = chat.chat or {}
     history = chat_data.get('history') or {}
     current_id = getattr(chat, 'current_message_id', None) or history.get('currentId')

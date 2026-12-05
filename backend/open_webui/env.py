@@ -1075,7 +1075,16 @@ ENABLE_IMAGE_CONTENT_TYPE_EXTENSION_FALLBACK = (
     os.getenv('ENABLE_IMAGE_CONTENT_TYPE_EXTENSION_FALLBACK', 'False').lower() == 'true'
 )
 
+# Opt-in, content-free stage timing for the chat request path (diagnostics only).
+# See utils/chat_latency.py; when off, the chat path only pays a boolean check.
+ENABLE_CHAT_LATENCY_TRACE = os.getenv('ENABLE_CHAT_LATENCY_TRACE', 'False').lower() == 'true'
+
 CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE = os.getenv('CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE', '1')
+CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS = os.getenv('CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS', '50')
+try:
+    CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS = max(0, int(CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS))
+except ValueError:
+    CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS = 50
 
 if CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE == '':
     CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE = 1

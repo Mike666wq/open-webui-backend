@@ -91,12 +91,18 @@ async def process_pending_internal_messages(
         if not user or user.role not in VERIFIED_USER_ROLES:
             return
 
-        async with Chats._chat_transaction(parent_chat_id) as (_, chat):
+        async with Chats._chat_transaction(parent_chat_id) as (session, chat):
             if not chat or chat.user_id != user_id:
                 return
 
-            history = copy.deepcopy((chat.chat or {}).get('history') or {})
-            messages = history.get('messages') or {}
+            if chat.messages_normalized_at is not None:
+                # Marked chat: the rows are authoritative. Reading the embedded
+                # blob here would miss a message written after the switch.
+                messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=session) or {}
+                history = {'messages': messages, 'currentId': chat.current_message_id}
+            else:
+                history = copy.deepcopy((chat.chat or {}).get('history') or {})
+                messages = history.get('messages') or {}
             pending = [
                 message
                 for message in messages.values()
@@ -218,7 +224,8 @@ async def process_pending_internal_messages(
             messages[assistant_message_id] = assistant_message
             history['messages'] = messages
             history['currentId'] = assistant_message_id
-            chat.chat = {**(chat.chat or {}), 'history': history}
+            if chat.messages_normalized_at is None:
+                chat.chat = {**(chat.chat or {}), 'history': history}
             chat.current_message_id = assistant_message_id
             chat.updated_at = int(time.time())
 

@@ -94,10 +94,50 @@ def get_request_models(request):
     return ChainMap(provider_models, request.app.state.MODELS) if provider_models else request.app.state.MODELS
 
 
-async def load_provider_models(request, user):
+_MISSING = object()
+
+
+async def load_provider_models(request, user, refresh: bool = False):
+    """Load the caller's private provider catalog once per request.
+
+    The catalog is private to the verified user, so it lives on `request.state`
+    only (never on `app.state` or Redis). A later call in the same request — the
+    main dispatch, an auxiliary rewrite, or the second column of a multi-model
+    fan-out — reuses it. An empty catalog is cached too, so a user without
+    provider connections does not repeat the database scan. A different user id
+    on the same request object reloads, and `refresh=True` bypasses the cache
+    for explicit catalog refresh paths.
+    """
     from open_webui.utils.providers import list_visible_models
 
-    models = await list_visible_models(user) if user is not None else []
+    if user is None:
+        request.state.provider_models = {}
+        return []
+
+    user_id = getattr(user, 'id', None)
+    if user_id is None:
+        # Never share a cache entry keyed by a missing identity.
+        models = await list_visible_models(user)
+        request.state.provider_models = {model['id']: model for model in models}
+        return models
+
+    with_cache = getattr(request.state, 'provider_models_cache', None)
+    if with_cache is None:
+        with_cache = {}
+        request.state.provider_models_cache = with_cache
+    # Request-scoped lock: concurrent cold loads (e.g. parallel model tasks on
+    # a request that did not pre-warm) coalesce into one catalog query.
+    lock = getattr(request.state, 'provider_models_lock', None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.state.provider_models_lock = lock
+
+    async with lock:
+        models = _MISSING if refresh else with_cache.get(user_id, _MISSING)
+        if models is _MISSING:
+            models = await list_visible_models(user)
+            with_cache[user_id] = models
+
     request.state.provider_models = {model['id']: model for model in models}
     return models
 
@@ -146,7 +186,7 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
 
     # If there are no models, return an empty list
     if len(models) == 0:
-        return await load_provider_models(request, user)
+        return await load_provider_models(request, user, refresh=refresh)
 
     # Add arena models
     if config.get('evaluation.arena.enable'):
@@ -502,7 +542,7 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
     else:
         request.app.state.MODELS = models_dict
 
-    return models + await load_provider_models(request, user)
+    return models + await load_provider_models(request, user, refresh=refresh)
 
 
 async def check_model_access(user, model, model_info=None, db=None):

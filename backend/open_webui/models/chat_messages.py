@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select, delete, func, cast, Integer, distinct
+from sqlalchemy import bindparam, select, delete, func, cast, Integer, distinct, text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.response import merge_usage, normalize_usage
@@ -122,6 +122,57 @@ def _extract_tool_names(value: Any) -> list[str]:
     return names
 
 
+# Message keys that already have a dedicated column (or are structural).
+# Everything else is preserved in ``ext``.
+_COLUMN_JSON_KEYS = frozenset(
+    {
+        'role',
+        'parent_id',
+        'parentId',
+        'content',
+        'output',
+        'model_id',
+        'model',
+        'files',
+        'sources',
+        'embeds',
+        'meta',
+        'done',
+        'status_history',
+        'statusHistory',
+        'error',
+        'context_summary',
+        'contextSummary',
+        'usage',
+        'timestamp',
+        'user_id',
+        'chat_id',
+    }
+)
+
+
+def _ext_of(data: dict) -> dict:
+    """Message keys that have no dedicated column, preserved verbatim.
+
+    Normalized columns stay authoritative; ``ext`` only carries what the row
+    schema cannot express (fork-specific ``modelIdx``, ``user``/``models``
+    snapshots, vote data), so a stored message round-trips without loss.
+    """
+    ext = {
+        key: value
+        for key, value in data.items()
+        if key not in _COLUMN_JSON_KEYS and key not in ('info', 'childrenIds', 'id') and value is not None
+    }
+    # ``info`` is partly column-owned: ``usage`` comes from the usage column, so
+    # only the other keys are preserved here (fork/前端 custom info fields).
+    info = data.get('info')
+    if isinstance(info, dict):
+        extra_info = {key: value for key, value in info.items() if key != 'usage' and value is not None}
+        if extra_info:
+            ext['info'] = extra_info
+    return ext
+
+
 ####################
 # ChatMessage DB Schema
 ####################
@@ -163,6 +214,9 @@ class ChatMessage(Base):
     # Context compaction checkpoint
     context_summary = Column(Text, nullable=True)
 
+    # Message keys without a dedicated column (fork-specific fields)
+    ext = Column(JSON, nullable=True)
+
     # Timestamps
     created_at = Column(BigInteger, index=True)
     updated_at = Column(BigInteger)
@@ -173,6 +227,15 @@ class ChatMessage(Base):
         Index('chat_message_user_created_idx', 'user_id', 'created_at'),
         Index('chat_message_chat_role_done_idx', 'chat_id', 'role', 'done'),  # unfinished-assistant probe
     )
+
+
+def _merge_ext(message: ChatMessage, data: dict) -> None:
+    """Preserve message keys that have no dedicated column."""
+    ext = _ext_of(data)
+    if not ext:
+        return
+    existing = message.ext if isinstance(message.ext, dict) else {}
+    message.ext = {**existing, **ext}
 
 
 ####################
@@ -244,6 +307,7 @@ class ChatMessageTable:
         if usage:
             existing_usage = normalize_usage(message.usage)
             message.usage = existing_usage if usage == existing_usage else merge_usage(existing_usage, usage)
+        _merge_ext(message, data)
         message.updated_at = now
 
     @staticmethod
@@ -266,6 +330,7 @@ class ChatMessageTable:
             error=data.get('error'),
             usage=get_usage(data),
             context_summary=data.get('context_summary') or data.get('contextSummary'),
+            ext=_ext_of(data) or None,
             created_at=data.get('timestamp') or now,
             updated_at=now,
         )
@@ -306,17 +371,23 @@ class ChatMessageTable:
 
         if not messages:
             return
-        async with get_async_db_context(db) as db:
-            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
+        # Use the caller's session directly (not get_async_db_context, which only
+        # shares when DATABASE_ENABLE_SESSION_SHARING is on): the backfill must
+        # land in the same unit of work, not on a second locked connection.
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            insert = sqlite_insert if session.bind.dialect.name == 'sqlite' else pg_insert
             rows = [
                 self._build_message(f'{chat_id}-{mid}', chat_id, data.get('user_id') or user_id, data, int(time.time()))
                 for mid, data in messages.items()
             ]
-            await db.execute(
+            await session.execute(
                 insert(ChatMessage).on_conflict_do_nothing(index_elements=['id']),
                 [{column.name: getattr(row, column.name) for column in ChatMessage.__table__.columns} for row in rows],
             )
-            await db.commit()
+            if db is None:
+                await session.commit()
+            else:
+                await session.flush()
 
     async def get_message_by_id(self, id: str, db: Optional[AsyncSession] = None) -> Optional[ChatMessageModel]:
         async with get_async_db_context(db) as db:
@@ -338,6 +409,83 @@ class ChatMessageTable:
             )
             return result.scalar_one_or_none() is not None
 
+    async def merge_missing_ext(
+        self, chat_id: str, messages: dict[str, dict], db: AsyncSession | None = None
+    ) -> int:
+        """Preserve blob-only extension keys on rows that already exist.
+
+        Only keys the row does not already carry are added, so a normalized row
+        always wins for a key both sides know. Columns (including ``usage``) are
+        never touched: this only fills the ``ext`` bag.
+        """
+        if not messages:
+            return 0
+        from contextlib import nullcontext as _null
+
+        updated = 0
+        async with _null(db) if db is not None else get_async_db_context() as session:
+            for message_id, message in messages.items():
+                if not isinstance(message, dict):
+                    continue
+                extra = _ext_of(message)
+                if not extra:
+                    continue
+                row = await session.get(ChatMessage, f'{chat_id}-{message_id}')
+                if row is None:
+                    continue
+                existing = row.ext if isinstance(row.ext, dict) else {}
+                additions = {key: value for key, value in extra.items() if key not in existing}
+                if not additions:
+                    continue
+                row.ext = {**existing, **additions}
+                updated += 1
+            if db is None:
+                await session.commit()
+            else:
+                await session.flush()
+        return updated
+
+    async def get_messages_map_by_ids(
+        self, chat_id: str, message_ids: list[str], db: AsyncSession | None = None
+    ) -> dict[str, dict]:
+        """Read only the named rows of one chat (no whole-history rebuild)."""
+        ids = [f'{chat_id}-{mid}' for mid in message_ids if mid]
+        if not ids:
+            return {}
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            result = await session.execute(select(ChatMessage).where(ChatMessage.id.in_(ids)))
+            rows = result.scalars().all()
+
+        prefix = f'{chat_id}-'
+        return {
+            (row.id[len(prefix) :] if row.id.startswith(prefix) else row.id): self.row_to_message(
+                row, row.id[len(prefix) :] if row.id.startswith(prefix) else row.id
+            )
+            for row in rows
+        }
+
+    async def get_children_ids_by_parents(
+        self, chat_id: str, parent_ids: list[str], db: AsyncSession | None = None
+    ) -> dict[str, list[str]]:
+        """Child ids for the given parents, ordered as stored."""
+        parents = [parent for parent in parent_ids if parent]
+        if not parents:
+            return {}
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            result = await session.execute(
+                select(ChatMessage.id, ChatMessage.parent_id)
+                .where(ChatMessage.chat_id == chat_id, ChatMessage.parent_id.in_(parents))
+                .order_by(ChatMessage.created_at.asc())
+            )
+            rows = result.all()
+
+        prefix = f'{chat_id}-'
+        children: dict[str, list[str]] = {}
+        for row_id, parent_id in rows:
+            child_id = row_id[len(prefix) :] if row_id.startswith(prefix) else row_id
+            children.setdefault(parent_id, []).append(child_id)
+        return children
+
     async def get_messages_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> list[ChatMessageModel]:
         async with get_async_db_context(db) as db:
             result = await db.execute(
@@ -355,51 +503,185 @@ class ChatMessageTable:
         'created_at': 'timestamp',
     }
     # DB-internal columns excluded from the reconstructed message dict.
-    EXCLUDED_COLUMNS = frozenset({'id', 'chat_id', 'updated_at'})
+    # ``ext`` is excluded too: its keys are flattened into the message below.
+    EXCLUDED_COLUMNS = frozenset({'id', 'chat_id', 'updated_at', 'ext'})
 
-    async def get_messages_map_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> Optional[dict]:
-        """Build a {message_id: message_dict} map from chat_message rows.
+    @classmethod
+    def row_to_message(cls, row: ChatMessage, message_id: str) -> dict:
+        """Rebuild one ``chat.history.messages`` entry from a row.
 
-        Returns the same shape as chat.history.messages so callers
-        (get_message_list, middleware) work unchanged.  Returns None if
-        no rows exist for the chat (caller should fall back to the
-        embedded JSON blob for legacy chats).
+        Extension keys are applied first so a real column always wins over a
+        stale copy of the same key.
         """
-        async with get_async_db_context(db) as db:
-            result = await db.execute(select(ChatMessage).filter_by(chat_id=chat_id))
-            rows = result.scalars().all()
+        message: dict = {'id': message_id}
+        if isinstance(row.ext, dict):
+            message.update(row.ext)
+        for column in ChatMessage.__table__.columns:
+            if column.key in cls.EXCLUDED_COLUMNS:
+                continue
+            value = getattr(row, column.key)
+            if value is None:
+                continue
+            message[cls.DB_TO_JSON_KEY_MAP.get(column.key, column.key)] = value
+        message.setdefault('content', '')
+        if 'usage' in message:
+            # The usage column is authoritative; preserved info keys survive.
+            info = message.get('info')
+            info = dict(info) if isinstance(info, dict) else {}
+            info['usage'] = message['usage']
+            message['info'] = info
+        return message
 
-        if not rows:
-            return None
+    async def get_search_texts(
+        self,
+        chat_ids: list[str],
+        needles: list[str],
+        db: AsyncSession | None = None,
+        per_chat: int = 3,
+    ) -> dict[str, list[str]]:
+        """Matching message texts per chat, for building search snippets.
 
+        Only the rows that actually match are read — never the whole history —
+        so a result page costs one bounded query instead of one full history per
+        chat. Marked chats must use this path: their blob may hold superseded
+        text that the search itself no longer matches.
+        """
+        if not chat_ids or not needles:
+            return {}
+
+        found: dict[str, list[str]] = {chat_id: [] for chat_id in chat_ids}
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            dialect = session.bind.dialect.name
+            if dialect == 'sqlite':
+                content = "json_extract(content, '$')"
+                matches = f"json_type(content) = 'text' AND LOWER({content}) LIKE '%' || :needle || '%'"
+                select_content = f'{content} AS text'
+            elif dialect == 'postgresql':
+                content = "(content::jsonb #>> '{}')"
+                matches = f"jsonb_typeof(content::jsonb) = 'string' AND LOWER({content}) LIKE '%' || :needle || '%'"
+                select_content = f'{content} AS text'
+            else:
+                raise NotImplementedError(f'Unsupported dialect: {dialect}')
+
+            for needle in needles:  # needle order decides snippet priority
+                pending = [chat_id for chat_id in chat_ids if len(found[chat_id]) < per_chat]
+                if not pending:
+                    break
+                query = sql_text(f"""
+                    SELECT chat_id, {select_content}
+                    FROM chat_message
+                    WHERE chat_id IN :chat_ids AND {matches}
+                    ORDER BY chat_id, created_at
+                """).bindparams(bindparam('chat_ids', expanding=True))
+                rows = (await session.execute(query, {'chat_ids': pending, 'needle': needle})).all()
+                for chat_id, content_text in rows:
+                    bucket = found.setdefault(chat_id, [])
+                    # A message matching several needles is only collected once.
+                    if isinstance(content_text, str) and content_text not in bucket and len(bucket) < per_chat:
+                        bucket.append(content_text)
+        return found
+
+    @classmethod
+    def _message_select_plan(cls):
+        """Columns and key mapping for the ORM-free message read.
+
+        One ``select`` of plain columns plus a precomputed index -> JSON key
+        table: building dicts from a Row avoids instantiating a ``ChatMessage``
+        entity and running ``model_validate`` for every message, which dominates
+        the cost of a 500-message read. The column set is *every* column, so no
+        field can go missing the way a narrow projection would.
+        """
+        plan = cls.__dict__.get('_SELECT_PLAN')
+        if plan is None:
+            columns = ChatMessage.__table__.columns
+            # ``ext`` is read (its keys are flattened into the message) but not
+            # assigned as a message key, so it is selected alongside the rest.
+            selected = [columns['id']] + [column for column in columns if column.key != 'id']
+            assignments = tuple(
+                (index, cls.DB_TO_JSON_KEY_MAP.get(column.key, column.key))
+                for index, column in enumerate(selected)
+                if column.key not in cls.EXCLUDED_COLUMNS
+            )
+            ext_index = next(index for index, column in enumerate(selected) if column.key == 'ext')
+            plan = (selected, assignments, ext_index)
+            cls._SELECT_PLAN = plan
+        return plan
+
+    @classmethod
+    def _values_to_message(cls, assignments, ext, values, message_id: str) -> dict:
+        """Same output as :meth:`row_to_message`, from plain column values.
+
+        Kept as a separate builder so ``row_to_message`` (still used elsewhere)
+        is untouched; the two are held together by a test that compares their
+        output for a row carrying ext, usage, info and NULL columns.
+        """
+        message: dict = {'id': message_id}
+        if isinstance(ext, dict):
+            message.update(ext)
+        for index, key in assignments:
+            value = values[index]
+            if value is None:
+                continue
+            message[key] = value
+        message.setdefault('content', '')
+        if 'usage' in message:
+            info = message.get('info')
+            info = dict(info) if isinstance(info, dict) else {}
+            info['usage'] = message['usage']
+            message['info'] = info
+        return message
+
+    async def get_messages_map_and_marker(
+        self, chat_id: str, db: AsyncSession | None = None
+    ) -> tuple[dict | None, int | None]:
+        """Rows as a message map, plus the chat's normalization marker.
+
+        The marker rides along as a scalar subquery, so the caller no longer
+        needs a second round trip to decide whether the rows are authoritative.
+        Returns ``(None, marker)`` when the chat has no rows at all — the caller
+        distinguishes "no rows" from "empty history" from the marker.
+        """
+        from open_webui.models.chats import Chat
+
+        selected, assignments, ext_index = self._message_select_plan()
+        marker_column = (
+            select(Chat.messages_normalized_at).where(Chat.id == chat_id).scalar_subquery()
+        )
+
+        # Use the caller's session directly: a flushed-but-uncommitted backfill
+        # must be visible, and a new connection would not see it.
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            rows = (
+                await session.execute(
+                    select(*selected, marker_column.label('_marker')).where(
+                        ChatMessage.chat_id == chat_id
+                    )
+                )
+            ).all()
+
+            if not rows:
+                # A marked chat whose messages were all deleted must still report
+                # its marker, or the caller would fall back to the stale blob.
+                marker = (
+                    await session.execute(
+                        select(Chat.messages_normalized_at).where(Chat.id == chat_id)
+                    )
+                ).scalar_one_or_none()
+                return None, marker
+
+        marker = rows[0][-1]
         # Strip the composite-id prefix ("{chat_id}-") to recover the
         # original message_id used as map key.
         prefix = f'{chat_id}-'
         prefix_len = len(prefix)
-        col_keys = [c.key for c in ChatMessage.__table__.columns]
 
         messages_map: dict[str, dict] = {}
         for row in rows:
-            msg_id = row.id[prefix_len:] if row.id.startswith(prefix) else row.id
-
-            msg: dict = {'id': msg_id}
-            for key in col_keys:
-                if key in self.EXCLUDED_COLUMNS:
-                    continue
-                val = getattr(row, key)
-                if val is None:
-                    continue
-                json_key = self.DB_TO_JSON_KEY_MAP.get(key, key)
-                msg[json_key] = val
-
-            # Ensure content always has a value
-            msg.setdefault('content', '')
-
-            # Mirror usage into info.usage for callers that read it there
-            if 'usage' in msg:
-                msg['info'] = {'usage': msg['usage']}
-
-            messages_map[msg_id] = msg
+            row_id = row[0]
+            msg_id = row_id[prefix_len:] if row_id.startswith(prefix) else row_id
+            messages_map[msg_id] = self._values_to_message(
+                assignments, row[ext_index], row, msg_id
+            )
 
         # Reconstruct childrenIds from parentId links so that the map
         # is fully navigable (callers like the frontend rely on this).
@@ -418,6 +700,20 @@ class ChatMessageTable:
             if 'childrenIds' not in msg:
                 msg['childrenIds'] = []
 
+        return messages_map, marker
+
+    async def get_messages_map_by_chat_id(
+        self, chat_id: str, db: AsyncSession | None = None
+    ) -> dict | None:
+        """Build a {message_id: message_dict} map from chat_message rows.
+
+        Returns the same shape as chat.history.messages so callers
+        (get_message_list, middleware) work unchanged. Returns ``None`` if no
+        rows exist for the chat — the caller then falls back to the embedded
+        JSON blob — and ``{}`` never occurs here: an empty map and "no rows" are
+        different answers and callers depend on the difference.
+        """
+        messages_map, _ = await self.get_messages_map_and_marker(chat_id, db=db)
         return messages_map
 
     async def get_messages_by_user_id(

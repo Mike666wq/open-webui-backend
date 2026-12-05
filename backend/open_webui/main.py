@@ -222,7 +222,7 @@ from open_webui.tasks import (
     stop_item_tasks,
     stop_task,
 )  # Import from tasks.py
-from open_webui.utils import logger
+from open_webui.utils import chat_latency, logger
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.actions import chat_action as chat_action_handler
@@ -248,6 +248,17 @@ from open_webui.utils.chat_id import (
     is_saved_chat_id,
     is_temporary_chat_id,
 )
+from open_webui.utils.chat_latency import (
+    DISPATCH_START,
+    MODEL_CATALOG_READY,
+    NULL_TRACE,
+    PREPROCESS_END,
+    PREPROCESS_START,
+    TURN_WRITE_END,
+    TURN_WRITE_START,
+    UPSTREAM_RESPONDED,
+    begin as begin_chat_latency,
+)
 from open_webui.utils.chat_variables import (
     normalize_chat_variables,
 )
@@ -259,6 +270,7 @@ from open_webui.utils.logger import start_logger
 from open_webui.utils.middleware import (
     background_tasks_handler,
     build_chat_response_context,
+    get_response_data,
     process_chat_payload,
     process_chat_response,
     publish_chat_failed_event,
@@ -1203,16 +1215,22 @@ async def chat_completion(
     form_data: dict,
     user=Depends(get_verified_user),
 ):
+    # Diagnostics only; a no-op unless ENABLE_CHAT_LATENCY_TRACE is on.
+    latency = begin_chat_latency()
+    request.state.chat_latency = latency
+
     if not get_request_models(request):
         await get_all_models(request, user=user)
 
     await load_provider_models(request, user)
+    latency.mark(MODEL_CATALOG_READY)
     model_id = form_data.get('model', None)
     request.state.model_id = model_id
     model_item = form_data.pop('model_item', {})
     tasks = form_data.pop('background_tasks', None)
 
     metadata = {}
+    latency.mark(TURN_WRITE_START)
     try:
         model_info = None
         fallback_model = None
@@ -1538,6 +1556,14 @@ async def chat_completion(
                             variables=chat_variables,
                             folder_id=metadata.get('folder_id'),
                         ),
+                        # Attachments are indexed in the chat's own transaction.
+                        chat_files=[
+                            (user_message_id, file_item.get('id'))
+                            for file_item in (user_message.get('files') or [])
+                            if file_item.get('type') == 'file' and file_item.get('id')
+                        ]
+                        if user_message_id
+                        else None,
                     )
                     await publish_event(
                         request,
@@ -1574,24 +1600,6 @@ async def chat_completion(
                                 },
                             )
 
-                    # Insert chat files from user message if any
-                    user_message_files = user_message.get('files', [])
-                    if user_message_files:
-                        try:
-                            await Chats.insert_chat_files(
-                                chat_id,
-                                user_message_id,
-                                [
-                                    file_item.get('id')
-                                    for file_item in user_message_files
-                                    if file_item.get('type') == 'file'
-                                ],
-                                user.id,
-                            )
-                        except Exception as e:
-                            log.debug('Error inserting chat files: %s', e)
-                            pass
-
                     if initial_title_generation is not None and all_assistant_ids:
                         title_metadata = {
                             **metadata,
@@ -1620,6 +1628,7 @@ async def chat_completion(
                         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
 
                     user_message = metadata.get('user_message') or {}
+                    turn_metadata_written = False
                     assistant_message_id = metadata.get('assistant_message_id')
                     if assistant_message_id:
                         message = await Chats.get_message_by_id_and_message_id(chat_id, assistant_message_id)
@@ -1629,7 +1638,34 @@ async def chat_completion(
                             raise HTTPException(status_code=400, detail='Invalid response ID.')
                         metadata['user_message_id'] = message.get('parentId')
                     else:
-                        turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        # The turn's metadata rides in the same transaction: one
+                        # row write per turn instead of one per key group. Only the
+                        # owner owns those keys; a collaborator's turn must not
+                        # rewrite them (it keeps its own legacy task filtering).
+                        turn_fields = None
+                        if chat.user_id == user.id:
+                            turn_fields = {
+                                'models': user_message.get('models')
+                                or [entry['model_id'] for entry in message_ids]
+                            }
+                            if metadata.get('files') is not None:
+                                turn_fields['files'] = metadata['files']
+                        # Attachments are indexed inside the turn's transaction, so a
+                        # failed index write rolls the whole turn back.
+                        turn = await Chats.insert_chat_turn(
+                            chat_id,
+                            user,
+                            user_message,
+                            message_ids,
+                            chat_files=[
+                                (user_message.get('id'), file_item.get('id'))
+                                for file_item in (user_message.get('files') or [])
+                                if file_item.get('type') == 'file' and file_item.get('id')
+                            ],
+                            chat_fields=turn_fields,
+                            chat_variables=chat_variables if turn_fields is not None else None,
+                        )
+                        turn_metadata_written = turn_fields is not None
                         event_emitter = await get_event_emitter(
                             {**metadata, 'message_id': turn['currentId']}, update_db=False
                         )
@@ -1662,14 +1698,18 @@ async def chat_completion(
                                 log.exception('Failed to cancel chat.user_message timers for chat %s', chat_id)
 
                     if chat.user_id == user.id:
-                        selected_chat_models = user_message.get('models') or [
-                            entry['model_id'] for entry in message_ids
-                        ]
-                        chat_fields = {'models': selected_chat_models}
-                        if metadata.get('files') is not None:
-                            chat_fields['files'] = metadata['files']
-                        await Chats.update_chat_by_id(chat_id, chat_fields, touch=False)
-                        await Chats.update_chat_variables_by_id(chat_id, chat_variables)
+                        if not turn_metadata_written:
+                            selected_chat_models = user_message.get('models') or [
+                                entry['model_id'] for entry in message_ids
+                            ]
+                            chat_fields = {'models': selected_chat_models}
+                            if metadata.get('files') is not None:
+                                chat_fields['files'] = metadata['files']
+                            # A marked chat keeps its messages in rows; writing
+                            # these small keys must not decode and re-encode the
+                            # embedded history (unmarked still merges as before).
+                            await Chats.patch_chat_metadata_by_id(chat_id, chat_fields, touch=False)
+                            await Chats.update_chat_variables_by_id(chat_id, chat_variables, load_chat=False)
                     else:
                         tasks = {
                             key: value
@@ -1677,29 +1717,42 @@ async def chat_completion(
                             if key not in (TASKS.TITLE_GENERATION, TASKS.TAGS_GENERATION)
                         } or None
 
-                    user_message_files = user_message.get('files', [])
-                    if user_message_files:
-                        await Chats.insert_chat_files(
-                            chat_id,
-                            user_message.get('id'),
-                            [file.get('id') for file in user_message_files if file.get('type') == 'file'],
-                            user.id,
-                        )
+                    # A continued reply reuses an existing user message, so its
+                    # attachments have no turn write to join: link them best-effort.
+                    if assistant_message_id:
+                        user_message_files = user_message.get('files') or []
+                        if user_message_files and user_message.get('id'):
+                            await Chats.insert_chat_files(
+                                chat_id,
+                                user_message.get('id'),
+                                [
+                                    file_item.get('id')
+                                    for file_item in user_message_files
+                                    if file_item.get('type') == 'file'
+                                ],
+                                user.id,
+                            )
 
         request.state.metadata = metadata
         form_data['metadata'] = metadata
+        latency.mark(TURN_WRITE_END)
 
     except HTTPException:
+        latency.finish()
         raise
     except Exception as e:
+        latency.finish()
         log.warning(f'Error processing chat metadata: {e}')
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
 
-    async def process_chat(request, form_data, user, metadata, model, tasks=None):
+    async def process_chat(request, form_data, user, metadata, model, tasks=None, trace=NULL_TRACE):
         error_detail = None
+        trace_deferred = False
+        # Model calls made inside the auxiliary window count themselves.
+        trace_token = chat_latency.bind(trace)
         try:
             try:
                 if not metadata.get('direct'):
@@ -1718,27 +1771,54 @@ async def chat_completion(
                 # Saved chats load the message after approved tool calls run, so their results are kept
                 if metadata.get('assistant_message_id') and not is_saved_chat_id(metadata.get('chat_id')):
                     ctx = await build_chat_response_context(request, form_data, user, model, metadata, tasks, [])
+                trace.mark(PREPROCESS_START)
                 form_data, metadata, events, paused = await process_chat_payload(
-                    request, form_data, user, metadata, model
+                    request, form_data, user, metadata, model, trace=trace
                 )
+                trace.mark(PREPROCESS_END)
                 if paused:
+                    trace.set_outcome('paused')
                     return {'status': True, 'chat_id': metadata.get('chat_id'), 'paused': True}
 
+                trace.mark(DISPATCH_START)
                 response = await chat_completion_handler(request, form_data, user)
+                if isinstance(response, StreamingResponse):
+                    trace.mark(UPSTREAM_RESPONDED)
 
                 if isinstance(response, Response) and response.status_code >= 400:
+                    trace.set_outcome('failed')
                     error_detail = get_response_error_detail(response)
                     if metadata.get('session_id') and metadata.get('chat_id'):
                         return None
                     return response
+                if not isinstance(response, StreamingResponse) and trace is not NULL_TRACE:
+                    # Complete on return; only mark text the body actually carries.
+                    # Disabled tracing never decodes the body for diagnostics.
+                    _, response_body = get_response_data(response)
+                    if isinstance(response_body, dict) and response_body.get('error'):
+                        trace.set_outcome('failed')
+                    else:
+                        chat_latency.mark_response_body(trace, response_body)
 
                 if ctx is None:
                     ctx = await build_chat_response_context(request, form_data, user, model, metadata, tasks, events)
                 else:
                     ctx.update(form_data=form_data, metadata=metadata, events=events)
 
-                return await process_chat_response(response, ctx)
+                ctx['chat_latency'] = trace
+                ctx['event_emitter'] = trace.wrap_emitter(ctx.get('event_emitter'))
+
+                result = await process_chat_response(response, ctx)
+                if isinstance(result, StreamingResponse):
+                    # Legacy HTTP streaming: the body is consumed after this returns,
+                    # so the wrapper owns the outcome and finalisation.
+                    result.body_iterator = trace.wrap_stream(result.body_iterator)
+                    trace_deferred = True
+                else:
+                    trace.set_outcome('success')
+                return result
             except asyncio.CancelledError:
+                trace.set_outcome('cancelled')
                 log.info('Chat processing was cancelled')
                 try:
 
@@ -1752,6 +1832,7 @@ async def chat_completion(
                     pass
                 raise  # re-raise to ensure proper task cancellation handling
             except Exception as e:
+                trace.set_outcome('failed')
                 error_detail = e.detail if isinstance(e, HTTPException) else str(e)
                 if not (metadata.get('session_id') and metadata.get('chat_id')):
                     raise
@@ -1790,6 +1871,10 @@ async def chat_completion(
                         except Exception:
                             log.exception('Failed to publish chat failed event')
         finally:
+            chat_latency.unbind(trace_token)
+            if not trace_deferred:
+                trace.finish()
+
             # Clean up MCP clients.  Each client is isolated so one
             # failure doesn't skip the rest.
             #
@@ -1891,6 +1976,8 @@ async def chat_completion(
                 'message_id': assistant_message_id,
                 'task_id': str(uuid4()),
             }
+            # One trace per model task; multi-model fan-out is labeled, not per-model.
+            model_trace = latency.child(route='multi' if len(message_ids) > 1 else 'single')
 
             if is_saved_chat_id(chat_id):
                 await Chats.upsert_message_to_chat_by_id_and_message_id(
@@ -1921,6 +2008,7 @@ async def chat_completion(
                     k: v for k, v in (tasks or {}).items() if k not in (TASKS.TITLE_GENERATION, TASKS.TAGS_GENERATION)
                 }
                 or None,
+                trace=model_trace,
             )
             if is_internal:
                 subagent_results.append(await process)
@@ -1965,7 +2053,9 @@ async def chat_completion(
         # Legacy/direct: single model, synchronous
         metadata['message_id'] = message_ids[0]['message_id']
         try:
-            return await process_chat(request, form_data, user, metadata, model, tasks)
+            return await process_chat(
+                request, form_data, user, metadata, model, tasks, trace=latency.child(route='single')
+            )
         except HTTPException:
             raise
         except Exception as e:
@@ -2515,6 +2605,10 @@ async def get_app_config(request: Request):
                     'enable_autocomplete_generation': config.get('task.autocomplete.enable'),
                     'enable_community_sharing': config.get('ui.enable_community_sharing'),
                     'enable_message_rating': config.get('ui.enable_message_rating'),
+                    # A capability declaration, not a migration switch: it tells
+                    # the client to send ``message_delta`` instead of a whole
+                    # history snapshot. It never triggers a backfill.
+                    'chat_message_delta': True,
                     'enable_user_webhooks': config.get('ui.enable_user_webhooks'),
                     'enable_user_status': config.get('users.enable_status'),
                     'enable_admin_export': ENABLE_ADMIN_EXPORT,

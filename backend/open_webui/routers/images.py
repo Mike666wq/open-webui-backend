@@ -675,13 +675,18 @@ async def upload_image(request, image_data, content_type, metadata, user, db=Non
         message_id = metadata.get('message_id')
 
         if chat_id and message_id:
-            await Chats.insert_chat_files(
-                chat_id=chat_id,
-                message_id=message_id,
-                file_ids=[file_item.id],
-                user_id=user.id,
-                db=db,
-            )
+            # The generated image is already stored; linking it is best-effort and
+            # must not fail the upload.
+            try:
+                await Chats.insert_chat_files(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    file_ids=[file_item.id],
+                    user_id=user.id,
+                    db=db,
+                )
+            except Exception as e:
+                log.warning('Failed to link generated image %s to chat %s: %s', file_item.id, chat_id, e)
 
     url = request.app.url_path_for('get_file_content_by_id', id=file_item.id)
     return file_item, {
