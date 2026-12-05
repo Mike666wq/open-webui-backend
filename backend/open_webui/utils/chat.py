@@ -27,6 +27,7 @@ from open_webui.socket.main import (
     get_event_call,
     get_event_emitter,
 )
+from open_webui.utils import chat_latency
 from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
@@ -154,6 +155,8 @@ async def generate_chat_completion(
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
 ):
+    # A no-op unless the request is instrumented; counts auxiliary rewrites/retrieval.
+    chat_latency.note_aux_invocation()
     await load_provider_models(request, user)
     log.debug('generate_chat_completion: %s', form_data)
     if BYPASS_MODEL_ACCESS_CONTROL:

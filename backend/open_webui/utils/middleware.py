@@ -35,6 +35,7 @@ from open_webui.env import (
     BYPASS_MODEL_ACCESS_CONTROL,
     CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS,
     CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE,
+    CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS,
     ENABLE_API_OUTLET_FILTERS,
     ENABLE_CHAT_RESPONSE_BASE64_IMAGE_URL_CONVERSION,
     ENABLE_CHAT_RESPONSE_STREAM_INPLACE_APPEND,
@@ -82,12 +83,22 @@ from open_webui.socket.main import (
     get_event_emitter,
 )
 from open_webui.tasks import clear_response_stream, save_response_stream
+from open_webui.utils.response_stream_snapshot import ResponseStreamSnapshotThrottle
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.files import get_owner_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.chat_latency import (
+    AUX_END,
+    AUX_START,
+    FIRST_CONTENT,
+    FIRST_REASONING,
+    HISTORY_LOADED,
+    NULL_TRACE,
+    mark_received_text,
+)
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import compact_messages_for_request
 from open_webui.utils.files import (
@@ -2101,11 +2112,16 @@ async def chat_completion_files_handler(
 
     files = [item for item in (body.get('metadata', {}).get('files', None) or []) if item.get('type') != 'filesystem']
     if files:
-        # Check if all files are in full context mode
+        # Query generation is skipped only when every attachment already carries
+        # its full text independently of the query: explicit full context or a
+        # note (a note is always injected in full). Anything else — files,
+        # knowledge, mixed attachments — still generates queries as before.
+        # `full_context` passed to the source reader keeps its old meaning.
+        all_query_independent = all(item.get('context') == 'full' or item.get('type') == 'note' for item in files)
         all_full_context = all(item.get('context') == 'full' for item in files)
 
         queries = []
-        if not all_full_context:
+        if not all_query_independent:
             try:
                 queries_response = await generate_queries(
                     request,
@@ -2416,7 +2432,7 @@ def sanitize_tool_pairs(messages: list[dict]) -> list[dict]:
     return sanitized
 
 
-async def process_chat_payload(request, form_data, user, metadata, model):
+async def process_chat_payload(request, form_data, user, metadata, model, trace=NULL_TRACE):
     # Ensure chat_id is always a string — external API clients may omit it.
     if not isinstance(metadata.get('chat_id'), str):
         metadata['chat_id'] = ''
@@ -2578,6 +2594,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         include_file_context=metadata['include_file_context'],
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
+    trace.mark(HISTORY_LOADED)
 
     system_message = get_system_message(form_data.get('messages', []))
     if system_message:  # Chat Controls/User Settings
@@ -2721,6 +2738,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         except Exception as e:
             raise Exception(f'{e}')
 
+    # Auxiliary rewriting/retrieval (memory, web search, query generation, files,
+    # legacy tool calling) is timed as one segment, separate from turn writes.
+    trace.mark(AUX_START)
     features = form_data.pop('features', None) or {}
     extra_params['__features__'] = features
     if features:
@@ -3340,6 +3360,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             sources.extend(flags.get('sources', []))
         except Exception as e:
             log.exception(e)
+    trace.mark(AUX_END)
 
     # The tool loop restores these prompts before rebuilding file and tool source context.
     system_message = get_system_message(form_data['messages'])
@@ -4511,6 +4532,7 @@ async def streaming_chat_response_handler(response, ctx):
 
     event_emitter = ctx['event_emitter']
     event_caller = ctx['event_caller']
+    trace = ctx.get('chat_latency') or NULL_TRACE
     chat_id = metadata.get('chat_id') or ''
     save_to_chat = is_saved_chat_id(chat_id)
     continuing = bool(metadata.get('assistant_message_id'))
@@ -4990,7 +5012,10 @@ async def streaming_chat_response_handler(response, ctx):
                             },
                         )
 
-                async def stream_body_handler(response, form_data):
+                stream_snapshot_throttle = None
+
+                async def _stream_body_handler(response, form_data):
+                    nonlocal stream_snapshot_throttle
                     nonlocal usage
                     nonlocal finish_reason
                     nonlocal output
@@ -5011,8 +5036,9 @@ async def streaming_chat_response_handler(response, ctx):
 
                     joined_content = ''
                     joined_part_count = 0
+                    latest_snapshot_output = None
 
-                    async def save_current_response_stream(stream_output: list | None = None):
+                    async def persist_current_response_stream():
                         nonlocal joined_content
                         nonlocal joined_part_count
 
@@ -5024,7 +5050,9 @@ async def streaming_chat_response_handler(response, ctx):
                             joined_content = ''.join(content_parts)
                             joined_part_count = len(content_parts)
 
-                        current_stream_output = stream_output if stream_output is not None else full_output()
+                        current_stream_output = (
+                            latest_snapshot_output if latest_snapshot_output is not None else full_output()
+                        )
                         await save_response_stream(
                             request.app.state.redis,
                             response_stream_task_id,
@@ -5035,6 +5063,24 @@ async def streaming_chat_response_handler(response, ctx):
                             else joined_content or get_output_text(current_stream_output),
                             current_stream_output,
                         )
+
+                    snapshot_interval = (
+                        CHAT_RESPONSE_STREAM_SNAPSHOT_INTERVAL_MS / 1000
+                        if request.app.state.redis
+                        else 0
+                    )
+                    stream_snapshot_throttle = ResponseStreamSnapshotThrottle(
+                        persist_current_response_stream,
+                        snapshot_interval,
+                    )
+
+                    async def save_current_response_stream(
+                        stream_output: list | None = None, force: bool = True
+                    ):
+                        nonlocal latest_snapshot_output
+                        if stream_output is not None:
+                            latest_snapshot_output = stream_output
+                        await stream_snapshot_throttle.save(force=force)
 
                     def get_response_delta_key(delta_data: dict):
                         event_type = delta_data.get('type', '')
@@ -5079,7 +5125,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     else last_delta_data,
                                 }
                             )
-                            await save_current_response_stream()
+                            await save_current_response_stream(force=False)
                             delta_count = 0
                             last_delta_data = None
                             last_delta_type = None
@@ -5185,6 +5231,12 @@ async def streaming_chat_response_handler(response, ctx):
                                 )
 
                             if data:
+                                # Terminal provider error in an already-parsed SSE event:
+                                # record it here instead of inferring from raw bytes.
+                                if isinstance(data, dict) and (
+                                    data.get('error') or data.get('type') in ('error', 'response.failed')
+                                ):
+                                    trace.set_outcome('failed')
                                 if 'event' in data and not getattr(request.state, 'direct', False):
                                     await event_emitter(data.get('event', {}))
 
@@ -5209,6 +5261,13 @@ async def streaming_chat_response_handler(response, ctx):
                                 elif data.get('type', '').startswith('response.') or data.get('type', '') == 'error':
                                     response_data_type = data.get('type', '')
                                     response_data_is_delta = response_data_type.endswith('.delta')
+                                    if response_data_is_delta:
+                                        delta_text = data.get('delta')
+                                        if isinstance(delta_text, str) and delta_text.strip():
+                                            if 'reasoning' in response_data_type:
+                                                trace.mark(FIRST_REASONING)
+                                            elif 'output_text' in response_data_type or 'refusal' in response_data_type:
+                                                trace.mark(FIRST_CONTENT)
                                     output, response_metadata = handle_responses_streaming_event(data, output)
 
                                     if not response_data_is_delta:
@@ -5544,6 +5603,8 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                     if reasoning_content and not isinstance(reasoning_content, str):
                                         reasoning_content = f'{reasoning_content}'
+                                    # First non-empty reasoning text and first visible answer are separate.
+                                    mark_received_text(trace, reasoning=reasoning_content, content=value)
                                     reasoning_details = get_reasoning_details(delta)
                                     reasoning_detail_items = (
                                         [item for item in reasoning_details if isinstance(item, dict)]
@@ -5941,7 +6002,24 @@ async def streaming_chat_response_handler(response, ctx):
                         if responses_api_tool_calls:
                             tool_calls.append(_split_tool_calls(responses_api_tool_calls))
 
+                    # A provider response boundary may be followed by tool work
+                    # or another continuation round; make its final state
+                    # immediately recoverable before returning control. With
+                    # interval=0, the final delta flush already saved it.
+                    if stream_snapshot_throttle.interval_seconds > 0:
+                        await save_current_response_stream(force=True)
                     return normalize_usage(response_usage)
+
+                async def stream_body_handler(response, form_data):
+                    nonlocal stream_snapshot_throttle
+                    try:
+                        return await _stream_body_handler(response, form_data)
+                    finally:
+                        # Each invocation owns its timer, including tool/code
+                        # interpreter continuation rounds and their failures.
+                        if stream_snapshot_throttle is not None:
+                            await stream_snapshot_throttle.close()
+                            stream_snapshot_throttle = None
 
                 output_start = len(prior_output)
                 try:

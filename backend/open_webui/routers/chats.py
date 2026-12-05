@@ -287,24 +287,18 @@ def chat_search_content_text(text: str) -> str:
     return chat_search_content_query(text)
 
 
-def chat_search_snippet(chat: dict, search_text: str, max_length: int = 200) -> str | None:
+def build_search_snippet(contents, search_text: str, max_length: int = 200) -> str | None:
+    """Pick the first matching content and window it around the hit."""
     if not search_text:
         return None
 
-    history = chat.get('history', {})
-    messages = history.get('messages') if isinstance(history, dict) else None
-    if not messages:
-        messages = chat.get('messages', []) or []
-    if isinstance(messages, dict):
-        messages = messages.values()
-
+    # Each needle walks the whole corpus, so a one-shot iterator would be
+    # exhausted by the first (usually the full phrase) miss and every later
+    # term would silently find nothing.
+    contents = tuple(contents)
     needles = list(dict.fromkeys([search_text, *chat_search_terms(search_text)]))
     for needle in needles:
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-
-            content = message.get('content')
+        for content in contents:
             if not isinstance(content, str):
                 continue
 
@@ -322,6 +316,20 @@ def chat_search_snippet(chat: dict, search_text: str, max_length: int = 200) -> 
             return f'{"..." if start else ""}{snippet}{"..." if end < len(content) else ""}'
 
     return None
+
+
+def chat_search_snippet(chat: dict, search_text: str, max_length: int = 200) -> str | None:
+    """Snippet from the embedded history (legacy / not-yet-normalized chats)."""
+    history = chat.get('history', {})
+    messages = history.get('messages') if isinstance(history, dict) else None
+    if not messages:
+        messages = chat.get('messages', []) or []
+    if isinstance(messages, dict):
+        messages = messages.values()
+
+    return build_search_snippet(
+        (message.get('content') for message in messages if isinstance(message, dict)), search_text, max_length
+    )
 
 
 async def get_chat_config_values() -> dict:
@@ -998,9 +1006,27 @@ async def search_user_chats(
     skip = (page - 1) * limit
 
     search_text = chat_search_content_text(text)
+    chats = await Chats.get_chats_by_user_id_and_search_text(user.id, text, skip=skip, limit=limit, db=db)
+
+    # A marked chat's snippet must come from its rows: the blob may still hold
+    # text the search no longer matches. Read only the matching messages, in one
+    # bounded query for the whole page — never a full history per chat.
+    if search_text:
+        needles = list(dict.fromkeys([search_text, *chat_search_terms(search_text)]))
+        row_texts = await ChatMessages.get_search_texts(
+            [chat.id for chat in chats if chat.messages_normalized_at is not None], needles, db=db
+        )
+    else:
+        row_texts = {}
+
     chat_list = []
-    for chat in await Chats.get_chats_by_user_id_and_search_text(user.id, text, skip=skip, limit=limit, db=db):
+    for chat in chats:
         # Explicit fields: model_dump() would deep-copy the entire chat blob per row
+        if search_text and chat.messages_normalized_at is not None:
+            snippet = build_search_snippet(row_texts.get(chat.id, ()), search_text)
+        else:
+            # Unmarked/legacy: the embedded history is still the only complete source.
+            snippet = chat_search_snippet(chat.chat, search_text)
         chat_list.append(
             ChatTitleIdResponse(
                 id=chat.id,
@@ -1008,7 +1034,7 @@ async def search_user_chats(
                 updated_at=chat.updated_at,
                 created_at=chat.created_at,
                 last_read_at=chat.last_read_at,
-                snippet=chat_search_snippet(chat.chat, search_text),
+                snippet=snippet,
                 archived=chat.archived,
             )
         )
@@ -1512,8 +1538,52 @@ async def update_chat_by_id(
 ):
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if chat:
-        touch = 'history' in form_data.chat or 'messages' in form_data.chat
-        chat = await Chats.update_chat_by_id(id, form_data.chat, db=db, touch=touch)
+        marked = chat.messages_normalized_at is not None
+        patch = form_data.chat
+        if form_data.message_delta is not None and marked:
+            # A row-authoritative chat takes message changes only from the
+            # delta; a snapshot that rides along is meaningless and must not
+            # reach the write (where it would be rejected as an old-style save).
+            patch = {key: value for key, value in patch.items() if key not in ('history', 'messages')}
+        touch = 'history' in patch or 'messages' in patch
+        delta = form_data.message_delta
+        from open_webui.models.chats import MARKED_PATCH_KEYS
+
+        same_transaction = marked and delta is not None and set(patch) <= MARKED_PATCH_KEYS
+        if marked and delta is not None and not same_transaction:
+            # A delta request may only carry the keys the server can write in
+            # the same transaction; anything else is refused before any write
+            # instead of being merged and then left behind by a refused delta.
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    'code': 'chat_metadata_key_unsupported',
+                    'keys': sorted(set(patch) - MARKED_PATCH_KEYS),
+                },
+            )
+        if same_transaction:
+            # The non-message keys travel with the delta and land in the same
+            # transaction, so a refused delta cannot leave the metadata behind.
+            chat = await Chats.apply_message_delta_by_id(
+                id, delta, user=user, db=db, chat_patch=patch
+            ) or chat
+        elif marked:
+            # Message keys are gone, so this is a metadata patch: apply it
+            # without decoding the embedded history, then serve it back.
+            chat = await Chats.patch_chat_metadata_by_id(id, patch, touch=touch, hydrate=True) or chat
+            if delta is not None:
+                chat = await Chats.apply_message_delta_by_id(id, delta, user=user, db=db) or chat
+        else:
+            chat = await Chats.update_chat_by_id(id, patch, db=db, touch=touch)
+            if delta is not None:
+                # Unmarked: the legacy path translates the delta into a partial
+                # history write; a marked chat never merges the whole history.
+                chat = await Chats.apply_message_delta_by_id(id, delta, user=user, db=db) or chat
+        if chat is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail='Failed to update chat',
+            )
         if form_data.variables is not None:
             chat = (
                 await Chats.update_chat_variables_by_id(
@@ -1582,7 +1652,8 @@ async def update_chat_message_by_id(
         updates['meta'] = {'voice': form_data.voice}
     if not updates:
         raise HTTPException(400, 'No message changes supplied')
-    chat = await Chats.upsert_message_to_chat_by_id_and_message_id(id, message_id, updates)
+    # The response is the full chat, so this path explicitly asks for it.
+    chat = await Chats.upsert_message_to_chat_by_id_and_message_id(id, message_id, updates, load_chat=True)
 
     event_emitter = await get_event_emitter(
         {
