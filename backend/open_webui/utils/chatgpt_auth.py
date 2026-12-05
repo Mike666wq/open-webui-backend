@@ -626,6 +626,35 @@ def build_chatgpt_responses_payload(payload: dict[str, Any], model_id: str) -> d
         'stop',
     ):
         body.pop(unsupported, None)
+    # SIWC takes the system prompt as top-level ``instructions``; the generic
+    # converter folds it into the input as a ``developer`` message instead, which
+    # this endpoint ignores. Hoist the leading system turn back out.
+    body.pop('instructions', None)
+    input_items = body.get('input')
+    if isinstance(input_items, list):
+        hoisted = []
+        for item in input_items:
+            if (
+                not hoisted
+                and isinstance(item, dict)
+                and item.get('role') in ('developer', 'system')
+                and item.get('type', 'message') == 'message'
+            ):
+                parts = item.get('content')
+                text = ''
+                if isinstance(parts, str):
+                    text = parts
+                elif isinstance(parts, list):
+                    text = '\n'.join(
+                        part.get('text', '')
+                        for part in parts
+                        if isinstance(part, dict) and part.get('type') in ('text', 'input_text')
+                    )
+                if text.strip():
+                    body['instructions'] = text
+                    continue
+            hoisted.append(item)
+        body['input'] = hoisted
     if isinstance(body.get('tools'), list):
         supported_types = {'function', 'web_search', 'web_search_preview'}
         body['tools'] = [

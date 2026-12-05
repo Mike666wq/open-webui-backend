@@ -48,9 +48,7 @@ SESSION_SECRET = WEBUI_SECRET_KEY
 ALGORITHM = 'HS256'
 PASSWORD_BCRYPT_MAX_BYTES = 72
 
-##############
 # Auth Utils
-##############
 
 
 def verify_signature(payload: str, signature: str) -> bool:
@@ -222,9 +220,8 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-# Let the one who signed this token be remembered at every gate,
-# and may the claims therein honor the creator long after
-# the session has closed.
+# Let this token open only the doors it should,
+# and have the good manners to expire before overstaying its welcome.
 def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> str:
     payload = data.copy()
 
@@ -282,6 +279,18 @@ async def is_valid_token(decoded, redis=None) -> bool:
     token_type = decoded.get('typ', 'session')
     if token_type not in {'session', 'automation', 'subagent'}:
         return False
+    if decoded.get('sid'):
+        from open_webui.models.auth_sessions import AuthSessions
+        import time
+
+        session = await AuthSessions.get(decoded['sid'])
+        if (
+            not session
+            or session.user_id != decoded.get('id')
+            or session.refresh_token_id is None
+            or session.expires_at <= int(time.time())
+        ):
+            return False
     if token_type == 'session':
         config = await get_mfa_config()
         if is_mfa_required(decoded.get('auth_method', ''), config):
@@ -391,10 +400,7 @@ async def get_current_user(
     response: Response,
     background_tasks: BackgroundTasks,
     auth_token: HTTPAuthorizationCredentials = Depends(bearer_security),
-    # NOTE: We intentionally do NOT use Depends(get_session) here.
-    # Sessions are managed internally with short-lived context managers.
-    # This ensures connections are released immediately after auth queries,
-    # not held for the entire request duration (e.g., during 30+ second LLM calls).
+    # Use short-lived auth sessions so streaming requests do not retain DB connections.
 ):
     token = None
 
@@ -720,6 +726,8 @@ async def create_session_response(
         raise HTTPException(409, 'Authentication changed. Please sign in again.')
     if is_mfa_required(source, await get_mfa_config()) and not mfa_verified:
         raise HTTPException(401, 'Authenticator verification is required.')
+    # Scope-backed, so outer middleware (audit) can reuse the resolved user
+    request.state.user = user
     expires_delta = parse_duration(await Config.get('auth.jwt_expiry'))
     expires_at = int(time.time()) + int(expires_delta.total_seconds()) if expires_delta else None
     token = create_token(

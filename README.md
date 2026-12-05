@@ -1,80 +1,134 @@
-> 架构更新：目前只有 frontend（包含 Android 客户端）和 backend 两个开发仓库。见 [当前状态](docs/PROJECT_STATUS.md)。旧 client 自动同步已停用。
+<h2>Open WebUI</h2>
 
-> 两仓库共同进度见 [当前进度](docs/PROJECT_STATUS.md)，操作方式见 [GitHub 构建与人工验收](docs/CLOUD_DEVELOPMENT.md)。Codespaces 当前暂停使用，尚未验收可用。
+<p>Open WebUI is <a href="https://docs.openwebui.com/"><strong>a home for AI</strong></a>: an extensible, easy-to-use, self-hosted platform built to run entirely offline. Connect local models through Ollama, use OpenAI-compatible APIs for local and cloud models, or add agents through <a href="https://docs.openwebui.com/features/open-terminal/agents">Agent Client Protocol (ACP)</a>.</p>
 
-# Open WebUI Backend
+[English](README.md) |
+[简体中文](README.zh.md) |
+[繁體中文](README.zht.md) |
+[한국어](README.ko.md) |
+[Deutsch](README.de.md) |
+[Español](README.es.md) |
+[Français](README.fr.md) |
+[Italiano](README.it.md) |
+[Dansk](README.da.md) |
+[日本語](README.ja.md) |
+[Polski](README.pl.md) |
+[Русский](README.ru.md) |
+[Bosanski](README.bs.md) |
+[العربية](README.ar.md) |
+[Norsk](README.no.md) |
+[Português (Brasil)](README.br.md) |
+[ไทย](README.th.md) |
+[Türkçe](README.tr.md) |
+[Українська](README.uk.md) |
+[বাংলা](README.bn.md) |
+[Ελληνικά](README.gr.md) |
+[Tiếng Việt](README.vi.md)
 
-这是 `Mike666wq` 自行维护的 Open WebUI 后端开发仓库。官方源码先以固定版本快照导入本地，在这里开发、验证后再提交；没有上游 GitHub 自动同步或官方发布工作流。
+[![Open WebUI Demo](https://cdn.openwebui.com/open-webui-demo.gif)](https://docs.openwebui.com/)
 
-当前基线是 Open WebUI **0.12.2**、提交 `6a18585ff4c2e5f6805f682222cfbc46dc669ef8`。来源、归档摘要和镜像摘要记录在 [backend.upstream.json](backend.upstream.json)。官方许可、品牌资产和许可历史完整保留。
+![GitHub stars](https://img.shields.io/github/stars/open-webui/open-webui?style=social)
+![GitHub forks](https://img.shields.io/github/forks/open-webui/open-webui?style=social)
+![GitHub watchers](https://img.shields.io/github/watchers/open-webui/open-webui?style=social)
+![GitHub repo size](https://img.shields.io/github/repo-size/open-webui/open-webui)
+![GitHub language count](https://img.shields.io/github/languages/count/open-webui/open-webui)
+![GitHub top language](https://img.shields.io/github/languages/top/open-webui/open-webui)
+![GitHub last commit](https://img.shields.io/github/last-commit/open-webui/open-webui?color=red)
+[![Discord](https://img.shields.io/badge/Discord-Open_WebUI-blue?logo=discord&logoColor=white)](https://discord.gg/5rJgQTnV4s)
+[![](https://img.shields.io/static/v1?label=Sponsor&message=Support&logo=GitHub&color=%23fe8e86)](https://github.com/sponsors/open-webui)
 
-## 两个仓库的职责
+[Explore Open WebUI →](https://docs.openwebui.com/)
 
-- `open-webui-frontend`：Svelte/Vite DIY 网页及已校验的静态资源发布。
-- `open-webui-backend`：Python API、资源管理后续开发、数据库迁移、后端镜像。
-- Android 原生外壳、APK 签名与发布已归入 `open-webui-frontend/apps/client/`；旧 client 仓库仅保留历史。
+### Installation
 
-本仓库不重复维护 Svelte 组件。根 `package.json` 和 `CHANGELOG.md` 是官方后端读取版本所需的元数据，不用它们运行 `npm install`。`pyproject.toml`、`uv.lock`、`hatch_build.py` 保留用于依赖和来源审计；本仓库不使用官方 wheel 构建流程。
+#### Python
 
-## 推荐开发方式
+```bash
+# With uv installed (macOS/Linux)
+DATA_DIR=~/.open-webui uvx --python 3.12 open-webui@latest serve
 
-本地只编辑和推送；GitHub Actions 执行源码、生命周期、迁移检查和镜像构建。前端已发布成功后，本仓库同步 `frontend.lock.json`，显式派发 Backend 工作流；验收通过才更新 GHCR latest。人工验收拉取已构建镜像，使用独立测试数据。Codespaces 暂停使用。
-
-## 可选本地源码开发
-
-使用 **Python 3.11 或 3.12**，建议 3.11。首次准备依赖：
-
-```sh
-cd /Users/bbben/Desktop/open-webui-client/open-webui-backend
-python3.11 -m venv .venv
-.venv/bin/python -m pip install -r backend/requirements.txt
+# Or install and run with pip (Python 3.12)
+pip install open-webui
+open-webui serve
 ```
 
-日常开发分别启动 API 与现有前端，不必反复构建镜像：
+Then open [http://localhost:8080](http://localhost:8080).
 
-```sh
-# 后端；仅监听本机 8081，自动重载 backend/open_webui
-.venv/bin/python scripts/dev_backend.py
+#### Docker
 
-# 另一个终端：真实 DIY 前端，连接这次开发的后端
-cd /Users/bbben/Desktop/open-webui-client/open-webui-frontend
-WEBUI_BACKEND_URL=http://127.0.0.1:8081 npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```bash
+docker run -d -p 3000:8080 --add-host=host.docker.internal:host-gateway -v open-webui:/app/backend/data --name open-webui --restart always ghcr.io/open-webui/open-webui:main
 ```
 
-开发启动器固定使用 `.local/dev/` 下的新数据库、文件和密钥；不会继承生产数据库、Redis、S3 或模型服务配置。首次测试账号只在这个隔离环境创建。先用以下命令查看非敏感配置：
+Then open [http://localhost:3000](http://localhost:3000).
 
-```sh
-python3 scripts/dev_backend.py --print-config
-```
+| Image tag | Includes                                                                                 |
+| --------- | ---------------------------------------------------------------------------------------- |
+| `:main`   | Standard image with local AI dependencies                                                |
+| `:slim`   | Lightweight image using external services for embeddings, document extraction, and voice |
+| `:cuda`   | Open WebUI with CUDA acceleration                                                        |
+| `:ollama` | Open WebUI bundled with Ollama                                                           |
+| `:dev`    | Latest development build                                                                 |
 
-## 检查与镜像
+Add these options to `docker run` before the image name as needed:
 
-```sh
-python3 scripts/check_source.py
-python3 -m unittest discover -s tests -v
-python3 scripts/prepare_frontend.py
-docker build -t open-webui-backend:dev .
-```
+| Option                                               | Purpose                                                                                  |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `-e OLLAMA_BASE_URL=http://your-ollama-server:11434` | Connect to Ollama on another server                                                      |
+| `-e OPENAI_API_KEY=your_secret_key`                  | Set your OpenAI API key                                                                  |
+| `-e HF_HUB_OFFLINE=1`                                | Disable Hugging Face model downloads for offline use                                     |
+| `--gpus all`                                         | Enable Nvidia GPU access for `:cuda` or `:ollama`; requires the Nvidia Container Toolkit |
 
-前端必须从本仓库 `frontend.lock.json` 对应的发布包准备，核对 ZIP、manifest、完整提交和逐文件摘要。输出在 `.build/frontend/`；已有其他提交的本地 `dist` 不能直接替代。需要离线使用时传入 `--archive /path/to/open-webui-frontend.zip`。
+See the [Docker installation guide](https://docs.openwebui.com/getting-started/quick-start/) for setup instructions and configuration options.
 
-镜像基于固定摘要的同版官方标准 CPU 镜像，继承其依赖后完整替换 Python 源码和 DIY 前端。若修改官方 requirements，需要相应调整镜像安装层；来源检查会阻止只改依赖声明而复用旧运行环境。生产切换还需核对实际使用的 CPU/CUDA/Ollama/slim 变体。
+#### Desktop App
 
-本仓库负责后端检查和 GHCR 镜像；它与客户端共享前端版本锁，但不重复编译 Svelte、不构建 APK，也不自动部署生产。流程见 [CI.md](docs/CI.md)。
+[Download the native desktop app](https://github.com/open-webui/desktop) for macOS, Windows, and Linux.
 
-## 当前阶段与数据边界
+[Read the docs →](https://docs.openwebui.com/getting-started/)
 
-资源生命周期 API、模型、增量迁移和隔离测试已合入；SQLite 生命周期与 PostgreSQL 迁移检查已有 GitHub 成功记录，镜像发布及独立测试环境注册登录也已通过。它们不代表真实多人/多设备、生产副本迁移和空间回收已全面验收。需求与剩余验收见 [RESOURCE_MANAGEMENT.md](docs/RESOURCE_MANAGEMENT.md)。
+### Ecosystem
 
-正式切换镜像前必须确认数据挂载、数据库、向量／对象存储和原有 secret，做完整一致性备份并在独立副本演练。原服务地址和数据可继续使用；启动本地测试或创建镜像不会迁移或清理生产数据。
+- [Open Terminal](https://github.com/open-webui/open-terminal) / [Terminals (Enterprise)](https://github.com/open-webui/terminals): The action layer that turns Open WebUI into a full agent harness, with enterprise orchestration for per-user workspaces.
+- [Knowledge Base Sync (oikb)](https://github.com/open-webui/oikb): Mirror folders, repos, buckets, and wikis into Open WebUI Knowledge Bases with incremental sync.
+- [Open WebUI Computer](https://github.com/open-webui/computer): Your computer in any browser: files, editor, terminal, git, and optional AI agents, running on your real machine.
 
-不要把 `.env`、密钥、数据库、上传、备份和真实聊天提交到此公共仓库。已有 `LICENSE`、`LICENSE_NOTICE` 和 `LICENSE_HISTORY` 说明适用的上游许可；官方说明备份在 [UPSTREAM_README.md](docs/UPSTREAM_README.md)。
+See the [ecosystem documentation](https://docs.openwebui.com/ecosystem/) for details.
 
+### Troubleshooting and Updates
 
-## 厂商接入
+See the [troubleshooting guide](https://docs.openwebui.com/troubleshooting/) for connection issues and the [updating guide](https://docs.openwebui.com/getting-started/updating) to update your installation.
 
-新厂商账号、共享 API 和 ChatGPT 首次授权见 [厂商连接指南](docs/provider-connections.md)。
+### Documentation
 
-## 录音转文档
+See the [docs](https://docs.openwebui.com/) for configuration and usage, and the [roadmap](https://docs.openwebui.com/roadmap/) for planned work.
 
-配置、长录音任务、模型兼容性及验收方式见 [录音转文档](docs/recording-documents.md)。
+For Docker Compose, Kubernetes, and other setups, see the [installation docs](https://docs.openwebui.com/getting-started/).
+
+### Support
+
+[Open an issue](https://github.com/open-webui/open-webui/issues) or [start a discussion](https://github.com/open-webui/open-webui/discussions).
+
+Find us on [Reddit](https://www.reddit.com/r/OpenWebUI/), [X](https://x.com/OpenWebUI), and [Discord](https://discord.gg/5rJgQTnV4s).
+
+### Security
+
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/open-webui/open-webui/security). Security reports are accepted only through GitHub.
+
+### Star History
+
+<a href="https://star-history.com/#open-webui/open-webui&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=open-webui/open-webui&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=open-webui/open-webui&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=open-webui/open-webui&type=Date" />
+  </picture>
+</a>
+
+#### License
+
+Includes code under the Open WebUI License, which requires preserving the Open WebUI branding, and prior contributions under their original licenses. See [LICENSE](./LICENSE) and [LICENSE_HISTORY](./LICENSE_HISTORY) for terms and history.
+
+[Enterprise](https://docs.openwebui.com/enterprise) · [Careers](https://careers.openwebui.com/) · [Sponsor](https://github.com/sponsors/open-webui)
+
+Created by [Timothy Jaeryang Baek](https://github.com/tjbck).

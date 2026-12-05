@@ -5,9 +5,9 @@ import inspect
 import logging
 import time
 import uuid
-from types import SimpleNamespace
 from typing import Any
 
+from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from open_webui.env import ENABLE_FUNCTIONS, VERSION
@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 
 MAX_STRING_LENGTH = 1000
 EVENT_WEBHOOKS_CONFIG_KEY = 'events.webhooks'
+# Renamed events, so saved webhook filters that name the old event keep working (and are not skipped as invalid).
+LEGACY_EVENT_NAMES = {'config.terminal_servers.updated': 'config.machines.updated'}
 LEGACY_WEBHOOK_CONFIG_KEY = 'webhook_url'
 DEFAULT_WEBHOOK_ID = 'default'
 
@@ -42,6 +44,13 @@ class EventDefinition(BaseModel):
 
 class EventDefinitions(BaseModel):
     model_config = ConfigDict(frozen=True)
+
+    COMMENT_CREATED: EventDefinition = EventDefinition(
+        name='comment.created', description='A resource comment or reply was created.', message='Comment created'
+    )
+    COMMENT_UPDATED: EventDefinition = EventDefinition(
+        name='comment.updated', description='A resource comment was edited.', message='Comment updated'
+    )
 
     SYSTEM_STARTUP_STARTED: EventDefinition = EventDefinition(
         name='system.startup.started', description='Application startup began.', message='Startup started'
@@ -76,10 +85,10 @@ class EventDefinitions(BaseModel):
         description='Tool server configuration was updated.',
         message='Config Tool Servers updated',
     )
-    CONFIG_TERMINAL_SERVERS_UPDATED: EventDefinition = EventDefinition(
-        name='config.terminal_servers.updated',
-        description='Terminal server configuration was updated.',
-        message='Config Terminal Servers updated',
+    CONFIG_MACHINES_UPDATED: EventDefinition = EventDefinition(
+        name='config.machines.updated',
+        description='Machine configuration was updated.',
+        message='Config Machines updated',
     )
     CONFIG_CODE_EXECUTION_UPDATED: EventDefinition = EventDefinition(
         name='config.code_execution.updated',
@@ -356,6 +365,9 @@ class EventDefinitions(BaseModel):
     NOTE_ACCESS_UPDATED: EventDefinition = EventDefinition(
         name='note.access_updated', description='Note access was updated.', message='Note access updated'
     )
+    NOTE_FOLDER_UPDATED: EventDefinition = EventDefinition(
+        name='note.folder_updated', description='A note folder assignment was updated.', message='Note folder updated'
+    )
     NOTE_PINNED: EventDefinition = EventDefinition(
         name='note.pinned', description='A note was pinned.', message='Note pinned'
     )
@@ -483,6 +495,16 @@ class EventDefinitions(BaseModel):
     MODEL_DISABLED: EventDefinition = EventDefinition(
         name='model.disabled', description='A model was disabled.', message='Model disabled'
     )
+    MODEL_AVAILABLE: EventDefinition = EventDefinition(
+        name='model.available',
+        description='A model appeared in the fetched model list.',
+        message='Model available',
+    )
+    MODEL_UNAVAILABLE: EventDefinition = EventDefinition(
+        name='model.unavailable',
+        description='A model disappeared from the fetched model list.',
+        message='Model unavailable',
+    )
     MODEL_ACCESS_UPDATED: EventDefinition = EventDefinition(
         name='model.access_updated', description='Model access was updated.', message='Model access updated'
     )
@@ -539,6 +561,12 @@ class EventDefinitions(BaseModel):
     )
     TOOL_UPDATED: EventDefinition = EventDefinition(
         name='tool.updated', description='A tool was updated.', message='Tool updated'
+    )
+    TOOL_ENABLED: EventDefinition = EventDefinition(
+        name='tool.enabled', description='A tool was enabled.', message='Tool enabled'
+    )
+    TOOL_DISABLED: EventDefinition = EventDefinition(
+        name='tool.disabled', description='A tool was disabled.', message='Tool disabled'
     )
     TOOL_DELETED: EventDefinition = EventDefinition(
         name='tool.deleted', description='A tool was deleted.', message='Tool deleted'
@@ -645,6 +673,11 @@ class EventDefinitions(BaseModel):
     AUTOMATION_DELETED: EventDefinition = EventDefinition(
         name='automation.deleted', description='An automation was deleted.', message='Automation deleted'
     )
+    AUTOMATION_ACCESS_UPDATED: EventDefinition = EventDefinition(
+        name='automation.access_updated',
+        description='Automation access was updated.',
+        message='Automation access updated',
+    )
     AUTOMATION_RUN_STARTED: EventDefinition = EventDefinition(
         name='automation.run_started', description='An automation run started.', message='Automation run started'
     )
@@ -671,6 +704,9 @@ class EventDefinitions(BaseModel):
     )
     IMAGE_EDITED: EventDefinition = EventDefinition(
         name='image.edited', description='An image was edited.', message='Image edited'
+    )
+    VIDEO_GENERATED: EventDefinition = EventDefinition(
+        name='video.generated', description='A video was generated.', message='Video generated'
     )
     AUDIO_SPEECH_REQUESTED: EventDefinition = EventDefinition(
         name='audio.speech_requested', description='Speech generation was requested.', message='Speech requested'
@@ -704,7 +740,7 @@ NOTIFICATION_EVENTS = (
     EVENTS.CHAT_FAILED.name,
     EVENTS.CHANNEL_MESSAGE.name,
     EVENTS.CALENDAR_ALERT.name,
-    EVENTS.RETRIEVAL_CONTENT_PROCESS_FAILED.name,
+    EVENTS.AUTOMATION_RUN_FAILED.name,
 )
 
 
@@ -743,6 +779,7 @@ def normalize_event_webhook(webhook: dict[str, Any], *, create: bool = False) ->
     url = str(webhook.get('url') or '').strip()
 
     events = [str(event).strip() for event in (webhook.get('events') or ['*']) if str(event).strip()]
+    events = [LEGACY_EVENT_NAMES.get(event, event) for event in events]
     events = events or ['*']
     for event_filter in events:
         if event_filter == '*':
@@ -1026,7 +1063,7 @@ def event_name(event: EventDefinition | str) -> str:
 
 
 def build_event(
-    request_or_app: Any,
+    request: Request | None,
     event: EventDefinition | str,
     *,
     actor: Any | None = None,
@@ -1035,9 +1072,10 @@ def build_event(
     source: str = 'api',
     data: dict | None = None,
     message: str | None = None,
+    event_id: str | None = None,
 ) -> Event:
     event_name_value = event_name(event)
-    app = getattr(request_or_app, 'app', request_or_app)
+    app = request.app if request is not None else None
     parts = event_name_value.split('.')
     resource = '.'.join(parts[:-1])
     instance_id = getattr(getattr(app, 'state', None), 'instance_id', None)
@@ -1049,7 +1087,7 @@ def build_event(
 
     return Event(
         schema=VERSION,
-        id=str(uuid.uuid4()),
+        id=event_id or str(uuid.uuid4()),
         event=event_name_value,
         resource=resource,
         operation=parts[-1],
@@ -1100,8 +1138,8 @@ def schedule_webhook_dispatch(app: Any, event: Event) -> None:
 
 
 class WebhookEventSink:
-    async def handle_event(self, app: Any, event: Event, request: Any | None = None) -> None:
-        schedule_webhook_dispatch(app, event)
+    async def handle_event(self, request: Request, event: Event) -> None:
+        schedule_webhook_dispatch(request.app, event)
 
 
 def schedule_notification_dispatch(app: Any, event: Event) -> None:
@@ -1114,34 +1152,37 @@ def schedule_notification_dispatch(app: Any, event: Event) -> None:
 
 
 class NotificationEventSink:
-    async def handle_event(self, app: Any, event: Event, request: Any | None = None) -> None:
+    async def handle_event(self, request: Request, event: Event) -> None:
         if event.event in NOTIFICATION_EVENTS:
-            schedule_notification_dispatch(app, event)
+            schedule_notification_dispatch(request.app, event)
 
 
 class SocketSessionEventSink:
-    async def handle_event(self, app: Any, event: Event, request: Any | None = None) -> None:
-        from open_webui.socket.main import refresh_chat_access
+    async def handle_event(self, request: Request, event: Event) -> None:
+        from open_webui.socket.main import refresh_chat_access, refresh_note_access
 
         if event.event in {
             EVENTS.FOLDER_ACCESS_UPDATED.name,
             EVENTS.FOLDER_UPDATED.name,
             EVENTS.FOLDER_PARENT_UPDATED.name,
             EVENTS.FOLDER_DELETED.name,
-            EVENTS.GROUP_MEMBER_REMOVED.name,
-            EVENTS.GROUP_MEMBER_ADDED.name,
-            EVENTS.GROUP_UPDATED.name,
-            EVENTS.GROUP_DELETED.name,
             EVENTS.CHAT_DELETED_ALL.name,
         }:
             await refresh_chat_access()
+            if event.event != EVENTS.CHAT_DELETED_ALL.name:
+                await refresh_note_access()
+        elif event.event == EVENTS.NOTE_FOLDER_UPDATED.name:
+            await refresh_note_access((event.subject or {}).get('id'))
         elif event.event in {
             EVENTS.CHAT_SHARED.name,
             EVENTS.CHAT_UNSHARED.name,
             EVENTS.CHAT_FOLDER_UPDATED.name,
             EVENTS.CHAT_DELETED.name,
+            EVENTS.CHAT_ARCHIVED.name,
         }:
-            await refresh_chat_access((event.subject or {}).get('id'))
+            subject = event.subject or {}
+            # User-scoped events (archive all, unshare all) recheck every chat.
+            await refresh_chat_access(subject.get('id') if subject.get('type') == 'chat' else None)
 
         if event.event not in {EVENTS.USER_DELETED.name, EVENTS.USER_ROLE_UPDATED.name}:
             return
@@ -1155,16 +1196,13 @@ class SocketSessionEventSink:
         await disconnect_user_sessions(str(subject['id']))
 
 
-async def dispatch_event_functions(
-    app: Any, event: Event, request: Any | None = None, extra_function_ids: list[str] | None = None
-) -> None:
+async def dispatch_event_functions(request: Request, event: Event, extra_function_ids: list[str] | None = None) -> None:
     if not ENABLE_FUNCTIONS:
         return
 
     from open_webui.models.functions import Functions
     from open_webui.utils.plugin import get_function_module_from_cache
 
-    context = request or SimpleNamespace(app=app)
     event_payload = event.model_dump()
 
     try:
@@ -1181,7 +1219,7 @@ async def dispatch_event_functions(
 
     for function in event_functions:
         try:
-            function_module, _, _ = await get_function_module_from_cache(context, function.id, function=function)
+            function_module, _, _ = await get_function_module_from_cache(request, function.id, function=function)
             handler = getattr(function_module, 'event', None)
             if not handler:
                 continue
@@ -1198,7 +1236,7 @@ async def dispatch_event_functions(
                 '__event__': event,
                 '__event_id__': event.id,
                 '__event_name__': event.event,
-                '__app__': app,
+                '__app__': request.app,
                 '__request__': request,
             }
             params = {key: value for key, value in extra_params.items() if accepts_kwargs or key in sig.parameters}
@@ -1211,24 +1249,32 @@ async def dispatch_event_functions(
             log.exception('Event function failed for %s', function.id)
 
 
-def schedule_event_function_dispatch(app: Any, event: Event, request: Any | None = None) -> None:
+def schedule_event_function_dispatch(request: Request, event: Event) -> None:
     try:
-        asyncio.create_task(dispatch_event_functions(app, event, request))
+        asyncio.create_task(dispatch_event_functions(request, event))
     except RuntimeError:
         log.exception('Event functions could not be scheduled for %s', event.event)
 
 
 class EventFunctionSink:
-    async def handle_event(self, app: Any, event: Event, request: Any | None = None) -> None:
-        schedule_event_function_dispatch(app, event, request)
+    async def handle_event(self, request: Request, event: Event) -> None:
+        schedule_event_function_dispatch(request, event)
 
 
 EVENT_SINKS = [SocketSessionEventSink(), EventFunctionSink(), WebhookEventSink(), NotificationEventSink()]
 
 
+async def _dispatch_event(request, event_payload):
+    for sink in EVENT_SINKS:
+        try:
+            await sink.handle_event(request, event_payload)
+        except Exception:
+            log.exception('Event sink failed for %s', event_payload.event)
+
+
 async def publish_event(
-    request_or_app: Any,
-    event: EventDefinition | str,
+    request: Request,
+    event: EventDefinition | str | Event,
     *,
     actor: Any | None = None,
     subject_id: Any | None = None,
@@ -1237,28 +1283,26 @@ async def publish_event(
     data: dict | None = None,
     message: str | None = None,
 ) -> None:
-    app = getattr(request_or_app, 'app', request_or_app)
-    request = request_or_app if hasattr(request_or_app, 'app') else None
-    event_payload = build_event(
-        request_or_app,
-        event,
-        actor=actor,
-        subject_id=subject_id,
-        subject_type=subject_type,
-        source=source,
-        data=data,
-        message=message,
+    """Deliver an event through the existing sinks. Call after committing source changes."""
+    event_payload = (
+        event
+        if isinstance(event, Event)
+        else build_event(
+            request,
+            event,
+            actor=actor,
+            subject_id=subject_id,
+            subject_type=subject_type,
+            source=source,
+            data=data,
+            message=message,
+        )
     )
-
-    for sink in EVENT_SINKS:
-        try:
-            await sink.handle_event(app, event_payload, request=request)
-        except Exception:
-            log.exception('Event sink failed for %s', event_payload.event)
+    await _dispatch_event(request, event_payload)
 
 
 async def publish_model_provider_request_failed(
-    request_or_app: Any,
+    request: Request,
     *,
     actor: Any | None,
     provider: str,
@@ -1319,7 +1363,7 @@ async def publish_model_provider_request_failed(
         data['upstream_message'] = error
 
     await publish_event(
-        request_or_app,
+        request,
         EVENTS.MODEL_PROVIDER_REQUEST_FAILED,
         actor=actor,
         subject_id=requested_model,

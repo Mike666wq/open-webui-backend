@@ -1,35 +1,40 @@
-from contextlib import nullcontext
+import os
 import time
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import bindparam, select, delete, func, cast, Integer, distinct, text as sql_text
-from sqlalchemy.ext.asyncio import AsyncSession
 from open_webui.internal.db import Base, get_async_db_context
-from open_webui.utils.response import merge_usage, normalize_usage
-from pydantic import BaseModel, ConfigDict
+from open_webui.utils.response import normalize_usage
+from open_webui.utils.session_records import has_pending_tool_approval, normalize_tool_output, recorded_timestamp
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
     Column,
+    Float,
     ForeignKey,
     Index,
     Integer,
+    Row,
     Text,
+    case,
     cast,
     delete,
+    distinct,
     func,
+    literal,
+    or_,
     select,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-####################
 # Helpers
-####################
 
 
 def _normalize_timestamp(timestamp: Optional[int]) -> float:
@@ -38,11 +43,11 @@ def _normalize_timestamp(timestamp: Optional[int]) -> float:
     if timestamp is None:
         return now
 
-    # Convert milliseconds to seconds if needed
+    # Treat values above the seconds-range cutoff as milliseconds.
     if timestamp > 10_000_000_000:
         timestamp = timestamp / 1000
 
-    # Validate: must be after 2020 and not in the future (with 1 day tolerance)
+    # Accept timestamps from 2020-01-01 through one day ahead of now, inclusive.
     min_valid = 1577836800  # 2020-01-01 00:00:00 UTC
     max_valid = now + 86400  # 1 day in the future (clock skew tolerance)
 
@@ -65,8 +70,9 @@ def _date_key(timestamp: int, tz: ZoneInfo) -> str:
 
 def get_usage(data: dict) -> Optional[dict]:
     """Extract and normalize usage from message data."""
-    usage = data.get('usage') or (data.get('info') or {}).get('usage')
-    return normalize_usage(usage) if usage else None
+    info = data.get('info')
+    usage = data.get('usage') or (info.get('usage') if isinstance(info, dict) else None)
+    return normalize_usage(usage) if isinstance(usage, dict) and usage else None
 
 
 def _token_columns(dialect: str):
@@ -86,6 +92,36 @@ def _token_columns(dialect: str):
         func.coalesce(extract('input_tokens'), extract('prompt_tokens')),
         func.coalesce(extract('output_tokens'), extract('completion_tokens')),
     )
+
+
+def _daily_usage_bucket(dialect: str, bucket_offset: int):
+    """Match Python's server-local day and legacy timestamp normalization in SQL."""
+    if dialect not in {'sqlite', 'postgresql'}:
+        return None
+    if dialect == 'postgresql':
+        # The database server/session can use a different timezone from the application.
+        zone = os.environ.get('TZ')
+        if zone is None:
+            localtime = str(Path('/etc/localtime').resolve())
+            if '/zoneinfo/' in localtime:
+                zone = localtime.split('/zoneinfo/', 1)[1]
+            elif time.timezone == 0 and not time.daylight:
+                zone = 'UTC'
+        try:
+            ZoneInfo(zone or '')
+        except (ValueError, ZoneInfoNotFoundError):
+            # Retain Python bucketing when the OS timezone has no portable IANA name.
+            return None
+
+    now = time.time()
+    seconds = case(
+        (ChatMessage.created_at > 10_000_000_000, cast(ChatMessage.created_at, Float) / 1000),
+        else_=ChatMessage.created_at,
+    )
+    timestamp = case((seconds.between(1577836800, now + 86400), seconds), else_=now) + bucket_offset
+    if dialect == 'sqlite':
+        return func.strftime('%Y-%m-%d', timestamp, 'unixepoch', 'localtime')
+    return func.to_char(func.timezone(zone, func.to_timestamp(timestamp)), 'YYYY-MM-DD')
 
 
 def _extract_tool_names(value: Any) -> list[str]:
@@ -122,60 +158,7 @@ def _extract_tool_names(value: Any) -> list[str]:
     return names
 
 
-# Message keys that already have a dedicated column (or are structural).
-# Everything else is preserved in ``ext``.
-_COLUMN_JSON_KEYS = frozenset(
-    {
-        'role',
-        'parent_id',
-        'parentId',
-        'content',
-        'output',
-        'model_id',
-        'model',
-        'files',
-        'sources',
-        'embeds',
-        'meta',
-        'done',
-        'status_history',
-        'statusHistory',
-        'error',
-        'context_summary',
-        'contextSummary',
-        'usage',
-        'timestamp',
-        'user_id',
-        'chat_id',
-    }
-)
-
-
-def _ext_of(data: dict) -> dict:
-    """Message keys that have no dedicated column, preserved verbatim.
-
-    Normalized columns stay authoritative; ``ext`` only carries what the row
-    schema cannot express (fork-specific ``modelIdx``, ``user``/``models``
-    snapshots, vote data), so a stored message round-trips without loss.
-    """
-    ext = {
-        key: value
-        for key, value in data.items()
-        if key not in _COLUMN_JSON_KEYS and key not in ('info', 'childrenIds', 'id') and value is not None
-    }
-    # ``info`` is partly column-owned: ``usage`` comes from the usage column, so
-    # only the other keys are preserved here (fork/前端 custom info fields).
-    info = data.get('info')
-    if isinstance(info, dict):
-        extra_info = {key: value for key, value in info.items() if key != 'usage' and value is not None}
-        if extra_info:
-            ext['info'] = extra_info
-    return ext
-
-
-####################
 # ChatMessage DB Schema
-####################
 
 
 class ChatMessage(Base):
@@ -204,7 +187,7 @@ class ChatMessage(Base):
     meta = Column(JSON, nullable=True)
 
     # Status
-    done = Column(Boolean, default=True)
+    done = Column(Boolean, nullable=True)
     status_history = Column(JSON, nullable=True)
     error = Column(JSON, nullable=True)
 
@@ -214,8 +197,7 @@ class ChatMessage(Base):
     # Context compaction checkpoint
     context_summary = Column(Text, nullable=True)
 
-    # Message keys without a dedicated column (fork-specific fields)
-    ext = Column(JSON, nullable=True)
+    data = Column(JSON, nullable=True)
 
     # Timestamps
     created_at = Column(BigInteger, index=True)
@@ -229,18 +211,7 @@ class ChatMessage(Base):
     )
 
 
-def _merge_ext(message: ChatMessage, data: dict) -> None:
-    """Preserve message keys that have no dedicated column."""
-    ext = _ext_of(data)
-    if not ext:
-        return
-    existing = message.ext if isinstance(message.ext, dict) else {}
-    message.ext = {**existing, **ext}
-
-
-####################
 # Pydantic Models
-####################
 
 
 class ChatMessageModel(BaseModel):
@@ -266,74 +237,82 @@ class ChatMessageModel(BaseModel):
     created_at: int
     updated_at: int
 
+    @field_validator('done', mode='before')
+    @classmethod
+    def normalize_done(cls, value: Optional[bool]) -> bool:
+        return value is not False
 
-####################
+
 # Table Operations
-####################
 
 
 class ChatMessageTable:
     @staticmethod
     def _apply_message_data(message: ChatMessage, data: dict, now: int) -> None:
-        """Overwrite only the fields the payload carries."""
-        if 'role' in data:
-            message.role = data['role']
-        if 'parent_id' in data or 'parentId' in data:
-            message.parent_id = data.get('parent_id') or data.get('parentId')
-        if 'content' in data:
-            message.content = data.get('content')
-        if 'output' in data:
-            message.output = data.get('output')
-        if 'model_id' in data or 'model' in data:
-            message.model_id = data.get('model_id') or data.get('model')
-        if 'files' in data:
-            message.files = data.get('files')
-        if 'sources' in data:
-            message.sources = data.get('sources')
-        if 'embeds' in data:
-            message.embeds = data.get('embeds')
-        if 'meta' in data:
-            message.meta = data.get('meta')
-        if 'done' in data:
-            message.done = data['done']
-        if 'status_history' in data or 'statusHistory' in data:
-            message.status_history = data.get('status_history') or data.get('statusHistory')
-        if 'error' in data:
-            message.error = data.get('error')
-        if 'context_summary' in data or 'contextSummary' in data:
-            message.context_summary = data.get('context_summary') or data.get('contextSummary')
-
-        usage = get_usage(data)
-        if usage:
-            existing_usage = normalize_usage(message.usage)
-            message.usage = existing_usage if usage == existing_usage else merge_usage(existing_usage, usage)
-        _merge_ext(message, data)
-        message.updated_at = now
+        """Overwrite only the columns the payload carries, keeping the message's author."""
+        replacement = ChatMessageTable._build_message(message.id, message.chat_id, message.user_id, data, now)
+        kept = {'id', 'chat_id', 'user_id'}
+        if 'timestamp' not in data:
+            kept.add('created_at')
+        for column in ChatMessage.__table__.columns:
+            json_key = ChatMessageTable.DB_TO_JSON_KEY_MAP.get(column.key, column.key)
+            # Usage may come under the legacy `info` key.
+            is_sent = (
+                column.key in data or json_key in data or (column.key == 'usage' and replacement.usage is not None)
+            )
+            if column.key not in kept and (is_sent or column.key in ('data', 'updated_at')):
+                setattr(message, column.key, getattr(replacement, column.key))
 
     @staticmethod
     def _build_message(composite_id: str, chat_id: str, user_id: str, data: dict, now: int) -> ChatMessage:
-        return ChatMessage(
+        def as_text(*keys: str) -> Optional[str]:
+            value = next((data[key] for key in keys if data.get(key)), None)
+            return value if isinstance(value, str) else None
+
+        message = ChatMessage(
             id=composite_id,
             chat_id=chat_id,
             user_id=user_id,
-            role=data.get('role', 'user'),
-            parent_id=data.get('parent_id') or data.get('parentId'),
+            role=as_text('role') or '',
+            parent_id=as_text('parent_id', 'parentId'),
             content=data.get('content'),
-            output=data.get('output'),
-            model_id=data.get('model_id') or data.get('model'),
+            output=normalize_tool_output(data.get('output')),
+            model_id=as_text('model_id', 'model'),
             files=data.get('files'),
             sources=data.get('sources'),
             embeds=data.get('embeds'),
             meta=data.get('meta'),
-            done=data.get('done', True),
+            done=data['done'] if isinstance(data.get('done'), bool) else None,
             status_history=data.get('status_history') or data.get('statusHistory'),
             error=data.get('error'),
             usage=get_usage(data),
-            context_summary=data.get('context_summary') or data.get('contextSummary'),
-            ext=_ext_of(data) or None,
-            created_at=data.get('timestamp') or now,
+            context_summary=as_text('context_summary', 'contextSummary'),
+            created_at=(recorded_timestamp(data.get('timestamp')) or 0) if 'timestamp' in data else now,
             updated_at=now,
         )
+        from_columns = ChatMessageTable._message_to_dict(message)
+        message.data = {
+            key: value
+            for key, value in data.items()
+            if key not in ('id', 'user_id', 'output') and (key not in from_columns or from_columns[key] != value)
+        }
+        return message
+
+    @classmethod
+    def _message_to_dict(cls, message: ChatMessage | Row) -> dict:
+        """Convert a row to the chat.history.messages shape, keeping only the fields it has set."""
+        message_dict = {
+            'id': message.id.removeprefix(f'{message.chat_id}-'),
+            **{
+                cls.DB_TO_JSON_KEY_MAP.get(column.key, column.key): getattr(message, column.key)
+                for column in ChatMessage.__table__.columns
+                if column.key not in cls.EXCLUDED_COLUMNS and getattr(message, column.key) is not None
+            },
+        }
+        if message_dict.get('role') == '':
+            del message_dict['role']
+        message_dict.setdefault('content', '')
+        return message_dict
 
     async def upsert_message(
         self,
@@ -342,8 +321,8 @@ class ChatMessageTable:
         user_id: str,
         data: dict,
         db: Optional[AsyncSession] = None,
-    ) -> Optional[ChatMessageModel]:
-        """Insert or update a chat message."""
+    ) -> None:
+        """Insert a chat message or update the stored one."""
         async with nullcontext(db) if db is not None else get_async_db_context() as session:
             now = int(time.time())
             # Use composite ID: {chat_id}-{message_id}
@@ -360,39 +339,31 @@ class ChatMessageTable:
                 await session.commit()
             else:
                 await session.flush()
-            return ChatMessageModel.model_validate(message)
 
-    async def upsert_messages(
-        self, chat_id: str, user_id: str, messages: dict[str, dict], db: AsyncSession | None = None
-    ) -> None:
-        """Backfill missing rows without overwriting newer message data."""
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-
-        if not messages:
-            return
-        # Use the caller's session directly (not get_async_db_context, which only
-        # shares when DATABASE_ENABLE_SESSION_SHARING is on): the backfill must
-        # land in the same unit of work, not on a second locked connection.
-        async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            insert = sqlite_insert if session.bind.dialect.name == 'sqlite' else pg_insert
-            rows = [
-                self._build_message(f'{chat_id}-{mid}', chat_id, data.get('user_id') or user_id, data, int(time.time()))
-                for mid, data in messages.items()
-            ]
-            await session.execute(
-                insert(ChatMessage).on_conflict_do_nothing(index_elements=['id']),
-                [{column.name: getattr(row, column.name) for column in ChatMessage.__table__.columns} for row in rows],
-            )
-            if db is None:
-                await session.commit()
-            else:
-                await session.flush()
+    def insert_messages(self, chat_id: str, messages: dict[str, dict], db: AsyncSession) -> None:
+        """Add a new chat's messages in the caller's transaction."""
+        now = int(time.time())
+        db.add_all(
+            self._build_message(f'{chat_id}-{message_id}', chat_id, message['user_id'], message, now)
+            for message_id, message in messages.items()
+        )
 
     async def get_message_by_id(self, id: str, db: Optional[AsyncSession] = None) -> Optional[ChatMessageModel]:
         async with get_async_db_context(db) as db:
             message = await db.get(ChatMessage, id)
             return ChatMessageModel.model_validate(message) if message else None
+
+    async def get_chat_ids_with_pending_approval(self, chat_ids: list[str], db: AsyncSession | None = None) -> set[str]:
+        if not chat_ids:
+            return set()
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatMessage.chat_id, ChatMessage.output)
+                .where(ChatMessage.chat_id.in_(chat_ids))
+                .where(ChatMessage.role == 'assistant')
+                .where(ChatMessage.done.is_(False))
+            )
+            return {chat_id for chat_id, output in result.all() if has_pending_tool_approval(output)}
 
     async def has_unfinished_assistant_by_chat_id(
         self,
@@ -409,82 +380,25 @@ class ChatMessageTable:
             )
             return result.scalar_one_or_none() is not None
 
-    async def merge_missing_ext(
-        self, chat_id: str, messages: dict[str, dict], db: AsyncSession | None = None
-    ) -> int:
-        """Preserve blob-only extension keys on rows that already exist.
-
-        Only keys the row does not already carry are added, so a normalized row
-        always wins for a key both sides know. Columns (including ``usage``) are
-        never touched: this only fills the ``ext`` bag.
-        """
-        if not messages:
-            return 0
-        from contextlib import nullcontext as _null
-
-        updated = 0
-        async with _null(db) if db is not None else get_async_db_context() as session:
-            for message_id, message in messages.items():
-                if not isinstance(message, dict):
-                    continue
-                extra = _ext_of(message)
-                if not extra:
-                    continue
-                row = await session.get(ChatMessage, f'{chat_id}-{message_id}')
-                if row is None:
-                    continue
-                existing = row.ext if isinstance(row.ext, dict) else {}
-                additions = {key: value for key, value in extra.items() if key not in existing}
-                if not additions:
-                    continue
-                row.ext = {**existing, **additions}
-                updated += 1
-            if db is None:
-                await session.commit()
-            else:
-                await session.flush()
-        return updated
-
-    async def get_messages_map_by_ids(
-        self, chat_id: str, message_ids: list[str], db: AsyncSession | None = None
-    ) -> dict[str, dict]:
-        """Read only the named rows of one chat (no whole-history rebuild)."""
-        ids = [f'{chat_id}-{mid}' for mid in message_ids if mid]
-        if not ids:
-            return {}
-        async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            result = await session.execute(select(ChatMessage).where(ChatMessage.id.in_(ids)))
-            rows = result.scalars().all()
-
-        prefix = f'{chat_id}-'
-        return {
-            (row.id[len(prefix) :] if row.id.startswith(prefix) else row.id): self.row_to_message(
-                row, row.id[len(prefix) :] if row.id.startswith(prefix) else row.id
+    async def get_pending_message_metas(
+        self, chat_id: str, message_id: str, db: Optional[AsyncSession] = None
+    ) -> list[dict]:
+        """The messages waiting to be answered after this reply."""
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatMessage.meta)
+                .where(ChatMessage.chat_id == chat_id)
+                .where(ChatMessage.parent_id == message_id)
+                .where(ChatMessage.role == 'user')
             )
-            for row in rows
-        }
+            return [meta for meta in result.scalars() if (meta or {}).get('status') == 'pending']
 
-    async def get_children_ids_by_parents(
-        self, chat_id: str, parent_ids: list[str], db: AsyncSession | None = None
-    ) -> dict[str, list[str]]:
-        """Child ids for the given parents, ordered as stored."""
-        parents = [parent for parent in parent_ids if parent]
-        if not parents:
-            return {}
-        async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            result = await session.execute(
-                select(ChatMessage.id, ChatMessage.parent_id)
-                .where(ChatMessage.chat_id == chat_id, ChatMessage.parent_id.in_(parents))
-                .order_by(ChatMessage.created_at.asc())
-            )
-            rows = result.all()
-
-        prefix = f'{chat_id}-'
-        children: dict[str, list[str]] = {}
-        for row_id, parent_id in rows:
-            child_id = row_id[len(prefix) :] if row_id.startswith(prefix) else row_id
-            children.setdefault(parent_id, []).append(child_id)
-        return children
+    async def has_queued_message(self, chat_id: str, message_id: str, db: Optional[AsyncSession] = None) -> bool:
+        """Whether the user or another chat sent a message while this reply was still running."""
+        return any(
+            meta.get('internal') is not True or meta.get('type') == 'message'
+            for meta in await self.get_pending_message_metas(chat_id, message_id, db)
+        )
 
     async def get_messages_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> list[ChatMessageModel]:
         async with get_async_db_context(db) as db:
@@ -503,218 +417,125 @@ class ChatMessageTable:
         'created_at': 'timestamp',
     }
     # DB-internal columns excluded from the reconstructed message dict.
-    # ``ext`` is excluded too: its keys are flattened into the message below.
-    EXCLUDED_COLUMNS = frozenset({'id', 'chat_id', 'updated_at', 'ext'})
+    EXCLUDED_COLUMNS = frozenset({'id', 'chat_id', 'updated_at', 'data'})
 
-    @classmethod
-    def row_to_message(cls, row: ChatMessage, message_id: str) -> dict:
-        """Rebuild one ``chat.history.messages`` entry from a row.
+    @staticmethod
+    def _child_ids(message: dict) -> list[str]:
+        """The message's saved childrenIds, strings only."""
+        child_ids = message.get('childrenIds')
+        return [child_id for child_id in child_ids if isinstance(child_id, str)] if isinstance(child_ids, list) else []
 
-        Extension keys are applied first so a real column always wins over a
-        stale copy of the same key.
+    def to_message(self, row: ChatMessage | Row) -> dict:
+        """The message dict a row was saved from, in the shape of chat.history.messages."""
+        return {**self._message_to_dict(row), **(row.data or {})}
+
+    async def get_messages_map_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> Optional[dict]:
+        """Build a {message_id: message_dict} map from chat_message rows.
+
+        Returns the same shape as chat.history.messages so callers
+        (get_message_list, middleware) work unchanged.  Returns None if
+        no rows exist for the chat.
         """
-        message: dict = {'id': message_id}
-        if isinstance(row.ext, dict):
-            message.update(row.ext)
-        for column in ChatMessage.__table__.columns:
-            if column.key in cls.EXCLUDED_COLUMNS:
-                continue
-            value = getattr(row, column.key)
-            if value is None:
-                continue
-            message[cls.DB_TO_JSON_KEY_MAP.get(column.key, column.key)] = value
-        message.setdefault('content', '')
-        if 'usage' in message:
-            # The usage column is authoritative; preserved info keys survive.
-            info = message.get('info')
-            info = dict(info) if isinstance(info, dict) else {}
-            info['usage'] = message['usage']
-            message['info'] = info
-        return message
+        return (await self.get_messages_maps_by_chat_ids([chat_id], db=db)).get(chat_id)
 
-    async def get_search_texts(
-        self,
-        chat_ids: list[str],
-        needles: list[str],
-        db: AsyncSession | None = None,
-        per_chat: int = 3,
-    ) -> dict[str, list[str]]:
-        """Matching message texts per chat, for building search snippets.
-
-        Only the rows that actually match are read — never the whole history —
-        so a result page costs one bounded query instead of one full history per
-        chat. Marked chats must use this path: their blob may hold superseded
-        text that the search itself no longer matches.
-        """
-        if not chat_ids or not needles:
-            return {}
-
-        found: dict[str, list[str]] = {chat_id: [] for chat_id in chat_ids}
-        async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            dialect = session.bind.dialect.name
-            if dialect == 'sqlite':
-                content = "json_extract(content, '$')"
-                matches = f"json_type(content) = 'text' AND LOWER({content}) LIKE '%' || :needle || '%'"
-                select_content = f'{content} AS text'
-            elif dialect == 'postgresql':
-                content = "(content::jsonb #>> '{}')"
-                matches = f"jsonb_typeof(content::jsonb) = 'string' AND LOWER({content}) LIKE '%' || :needle || '%'"
-                select_content = f'{content} AS text'
-            else:
-                raise NotImplementedError(f'Unsupported dialect: {dialect}')
-
-            for needle in needles:  # needle order decides snippet priority
-                pending = [chat_id for chat_id in chat_ids if len(found[chat_id]) < per_chat]
-                if not pending:
-                    break
-                query = sql_text(f"""
-                    SELECT chat_id, {select_content}
-                    FROM chat_message
-                    WHERE chat_id IN :chat_ids AND {matches}
-                    ORDER BY chat_id, created_at
-                """).bindparams(bindparam('chat_ids', expanding=True))
-                rows = (await session.execute(query, {'chat_ids': pending, 'needle': needle})).all()
-                for chat_id, content_text in rows:
-                    bucket = found.setdefault(chat_id, [])
-                    # A message matching several needles is only collected once.
-                    if isinstance(content_text, str) and content_text not in bucket and len(bucket) < per_chat:
-                        bucket.append(content_text)
-        return found
-
-    @classmethod
-    def _message_select_plan(cls):
-        """Columns and key mapping for the ORM-free message read.
-
-        One ``select`` of plain columns plus a precomputed index -> JSON key
-        table: building dicts from a Row avoids instantiating a ``ChatMessage``
-        entity and running ``model_validate`` for every message, which dominates
-        the cost of a 500-message read. The column set is *every* column, so no
-        field can go missing the way a narrow projection would.
-        """
-        plan = cls.__dict__.get('_SELECT_PLAN')
-        if plan is None:
-            columns = ChatMessage.__table__.columns
-            # ``ext`` is read (its keys are flattened into the message) but not
-            # assigned as a message key, so it is selected alongside the rest.
-            selected = [columns['id']] + [column for column in columns if column.key != 'id']
-            assignments = tuple(
-                (index, cls.DB_TO_JSON_KEY_MAP.get(column.key, column.key))
-                for index, column in enumerate(selected)
-                if column.key not in cls.EXCLUDED_COLUMNS
-            )
-            ext_index = next(index for index, column in enumerate(selected) if column.key == 'ext')
-            plan = (selected, assignments, ext_index)
-            cls._SELECT_PLAN = plan
-        return plan
-
-    @classmethod
-    def _values_to_message(cls, assignments, ext, values, message_id: str) -> dict:
-        """Same output as :meth:`row_to_message`, from plain column values.
-
-        Kept as a separate builder so ``row_to_message`` (still used elsewhere)
-        is untouched; the two are held together by a test that compares their
-        output for a row carrying ext, usage, info and NULL columns.
-        """
-        message: dict = {'id': message_id}
-        if isinstance(ext, dict):
-            message.update(ext)
-        for index, key in assignments:
-            value = values[index]
-            if value is None:
-                continue
-            message[key] = value
-        message.setdefault('content', '')
-        if 'usage' in message:
-            info = message.get('info')
-            info = dict(info) if isinstance(info, dict) else {}
-            info['usage'] = message['usage']
-            message['info'] = info
-        return message
-
-    async def get_messages_map_and_marker(
-        self, chat_id: str, db: AsyncSession | None = None
-    ) -> tuple[dict | None, int | None]:
-        """Rows as a message map, plus the chat's normalization marker.
-
-        The marker rides along as a scalar subquery, so the caller no longer
-        needs a second round trip to decide whether the rows are authoritative.
-        Returns ``(None, marker)`` when the chat has no rows at all — the caller
-        distinguishes "no rows" from "empty history" from the marker.
-        """
-        from open_webui.models.chats import Chat
-
-        selected, assignments, ext_index = self._message_select_plan()
-        marker_column = (
-            select(Chat.messages_normalized_at).where(Chat.id == chat_id).scalar_subquery()
-        )
-
-        # Use the caller's session directly: a flushed-but-uncommitted backfill
-        # must be visible, and a new connection would not see it.
-        async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            rows = (
-                await session.execute(
-                    select(*selected, marker_column.label('_marker')).where(
-                        ChatMessage.chat_id == chat_id
-                    )
+    async def get_messages_maps_by_chat_ids(
+        self, chat_ids: list[str], db: Optional[AsyncSession] = None
+    ) -> dict[str, dict]:
+        """get_messages_map_by_chat_id for many chats in one query; chats without rows are left out."""
+        rows = []
+        async with nullcontext(db) if db is not None else get_async_db_context() as db:
+            # Databases limit how many values one query may bind.
+            for start in range(0, len(chat_ids), 500):
+                # Plain rows, not session objects: callers change the returned messages and save them back.
+                result = await db.execute(
+                    select(ChatMessage.__table__).where(ChatMessage.chat_id.in_(chat_ids[start : start + 500]))
                 )
-            ).all()
+                rows.extend(result.all())
+        rows_by_chat_id: dict[str, list[Row]] = {}
+        for row in sorted(rows, key=lambda row: (row.created_at or 0, row.id)):
+            rows_by_chat_id.setdefault(row.chat_id, []).append(row)
+        return {chat_id: self._messages_map(chat_id, rows) for chat_id, rows in rows_by_chat_id.items()}
 
-            if not rows:
-                # A marked chat whose messages were all deleted must still report
-                # its marker, or the caller would fall back to the stale blob.
-                marker = (
-                    await session.execute(
-                        select(Chat.messages_normalized_at).where(Chat.id == chat_id)
-                    )
-                ).scalar_one_or_none()
-                return None, marker
+    def _messages_map(self, chat_id: str, rows: list[Row]) -> dict:
+        """The {message_id: message} map of one chat's rows."""
+        messages_map = {message['id']: message for message in map(self.to_message, rows)}
 
-        marker = rows[0][-1]
-        # Strip the composite-id prefix ("{chat_id}-") to recover the
-        # original message_id used as map key.
-        prefix = f'{chat_id}-'
-        prefix_len = len(prefix)
-
-        messages_map: dict[str, dict] = {}
-        for row in rows:
-            row_id = row[0]
-            msg_id = row_id[prefix_len:] if row_id.startswith(prefix) else row_id
-            messages_map[msg_id] = self._values_to_message(
-                assignments, row[ext_index], row, msg_id
-            )
+        # A partial save can move a child away without saving its old parent.
+        parent_ids = {msg_id: msg.get('parentId') for msg_id, msg in messages_map.items()}
+        for msg_id, msg in messages_map.items():
+            msg['childrenIds'] = [
+                child_id for child_id in self._child_ids(msg) if parent_ids.get(child_id, msg_id) == msg_id
+            ]
 
         # Reconstruct childrenIds from parentId links so that the map
         # is fully navigable (callers like the frontend rely on this).
         for msg_id, msg in messages_map.items():
             parent_id = msg.get('parentId')
             if parent_id and parent_id in messages_map:
-                parent = messages_map[parent_id]
-                children = parent.get('childrenIds')
-                if children is None:
-                    parent['childrenIds'] = [msg_id]
-                elif msg_id not in children:
+                children = messages_map[parent_id]['childrenIds']
+                if msg_id not in children:
                     children.append(msg_id)
 
-        # Ensure every message has a childrenIds list (leaf nodes get [])
-        for msg in messages_map.values():
-            if 'childrenIds' not in msg:
-                msg['childrenIds'] = []
+        # Siblings saved within the same second keep the order their parent lists them in.
+        created_at = {row.id.removeprefix(f'{chat_id}-'): row.created_at or 0 for row in rows}
+        position = {
+            child_id: index for msg in messages_map.values() for index, child_id in enumerate(msg['childrenIds'])
+        }
+        return {
+            msg_id: messages_map[msg_id]
+            for msg_id in sorted(messages_map, key=lambda msg_id: (created_at[msg_id], position.get(msg_id, 0)))
+        }
 
-        return messages_map, marker
+    async def get_messages_map_by_message_ids(
+        self, chat_id: str, message_ids: list[str], db: Optional[AsyncSession] = None
+    ) -> dict:
+        """The given messages of a chat, with all their children's ids, in the shape of chat.history.messages."""
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            result = await session.execute(
+                select(ChatMessage.__table__).where(
+                    ChatMessage.id.in_([f'{chat_id}-{message_id}' for message_id in message_ids])
+                )
+            )
+            messages_map = {message['id']: message for message in map(self.to_message, result.all())}
+            listed_ids = {child_id for message in messages_map.values() for child_id in self._child_ids(message)}
+            children = await session.execute(
+                select(ChatMessage.id, ChatMessage.parent_id)
+                .where(
+                    ChatMessage.chat_id == chat_id,
+                    or_(
+                        ChatMessage.parent_id.in_(message_ids),
+                        ChatMessage.id.in_([f'{chat_id}-{child_id}' for child_id in listed_ids]),
+                    ),
+                )
+                .order_by(ChatMessage.created_at, ChatMessage.id)
+            )
+            parent_ids = {row_id.removeprefix(f'{chat_id}-'): parent_id for row_id, parent_id in children.all()}
 
-    async def get_messages_map_by_chat_id(
-        self, chat_id: str, db: AsyncSession | None = None
-    ) -> dict | None:
-        """Build a {message_id: message_dict} map from chat_message rows.
-
-        Returns the same shape as chat.history.messages so callers
-        (get_message_list, middleware) work unchanged. Returns ``None`` if no
-        rows exist for the chat — the caller then falls back to the embedded
-        JSON blob — and ``{}`` never occurs here: an empty map and "no rows" are
-        different answers and callers depend on the difference.
-        """
-        messages_map, _ = await self.get_messages_map_and_marker(chat_id, db=db)
+        for message_id, message in messages_map.items():
+            message['childrenIds'] = [
+                child_id for child_id in self._child_ids(message) if parent_ids.get(child_id, message_id) == message_id
+            ]
+        for child_id, parent_id in parent_ids.items():
+            parent = messages_map.get(parent_id)
+            if parent is not None and child_id not in parent['childrenIds']:
+                parent['childrenIds'].append(child_id)
         return messages_map
+
+    async def get_message_metadata_map_by_chat_id(
+        self, chat_id: str, db: Optional[AsyncSession] = None
+    ) -> Optional[dict]:
+        """Build a {message_id: {parentId, meta}} map, without loading message content."""
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatMessage.id, ChatMessage.parent_id, ChatMessage.meta).filter_by(chat_id=chat_id)
+            )
+            rows = result.all()
+
+        if not rows:
+            return None
+
+        prefix = f'{chat_id}-'
+        return {row.id.removeprefix(prefix): {'parentId': row.parent_id, 'meta': row.meta} for row in rows}
 
     async def get_messages_by_user_id(
         self,
@@ -815,6 +636,37 @@ class ChatMessageTable:
             return True
 
     # Analytics methods
+    async def get_analytics_summary(
+        self,
+        start_date: Optional[int] = None,
+        end_date: Optional[int] = None,
+        group_id: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> dict[str, int]:
+        """Return dashboard totals without materializing every model, user, and chat group."""
+        async with get_async_db_context(db) as db:
+            from open_webui.models.groups import group_user_memberships
+
+            stmt = select(
+                func.count(ChatMessage.model_id).label('total_messages'),
+                func.count(distinct(ChatMessage.chat_id)).label('total_chats'),
+                func.count(distinct(ChatMessage.model_id)).label('total_models'),
+                # GROUP BY user_id included the anonymous/null group in the old summary.
+                (
+                    func.count(distinct(ChatMessage.user_id))
+                    + case((func.count() > func.count(ChatMessage.user_id), 1), else_=0)
+                ).label('total_users'),
+            ).where(ChatMessage.role == 'assistant')
+            if start_date:
+                stmt = stmt.where(ChatMessage.created_at >= start_date)
+            if end_date:
+                stmt = stmt.where(ChatMessage.created_at <= end_date)
+            if group_id:
+                group_users = select(group_user_memberships([group_id], True).c.user_id).scalar_subquery()
+                stmt = stmt.where(ChatMessage.user_id.in_(group_users))
+
+            return dict((await db.execute(stmt)).mappings().one())
+
     async def get_message_count_by_model(
         self,
         start_date: Optional[int] = None,
@@ -842,19 +694,21 @@ class ChatMessageTable:
             result = await db.execute(stmt)
             return {row.model_id: row.count for row in result.all()}
 
-    async def get_unique_counts_by_model(
+    async def get_model_analytics(
         self,
         start_date: Optional[int] = None,
         end_date: Optional[int] = None,
         group_id: Optional[str] = None,
         db: Optional[AsyncSession] = None,
     ) -> dict[str, dict]:
-        """Count distinct users and chats per model."""
+        """Count messages, distinct users, and chats per model in one pass."""
         async with get_async_db_context(db) as db:
             from open_webui.models.groups import group_user_memberships
 
             stmt = select(
                 ChatMessage.model_id,
+                func.max(ChatMessage.meta['model_name'].as_string()).label('model_name'),
+                func.count(ChatMessage.id).label('count'),
                 func.count(distinct(ChatMessage.user_id)).label('unique_users'),
                 func.count(distinct(ChatMessage.chat_id)).label('unique_chats'),
             ).filter(
@@ -874,6 +728,8 @@ class ChatMessageTable:
             result = await db.execute(stmt)
             return {
                 row.model_id: {
+                    'name': row.model_name if isinstance(row.model_name, str) and row.model_name.strip() else None,
+                    'count': row.count,
                     'unique_users': row.unique_users,
                     'unique_chats': row.unique_chats,
                 }
@@ -930,14 +786,14 @@ class ChatMessageTable:
                 for row in result.all()
             }
 
-    async def get_token_usage_by_user(
+    async def get_user_analytics(
         self,
         start_date: Optional[int] = None,
         end_date: Optional[int] = None,
         group_id: Optional[str] = None,
         db: Optional[AsyncSession] = None,
     ) -> dict[str, dict]:
-        """Aggregate token usage by user using database-level aggregation."""
+        """Aggregate all message counts and token usage per user in one pass."""
         async with get_async_db_context(db) as db:
             from open_webui.models.groups import group_user_memberships
 
@@ -946,6 +802,10 @@ class ChatMessageTable:
 
             input_tokens, output_tokens = _token_columns(dialect)
 
+            # The previous token query excluded anonymous users; keep those totals at zero.
+            input_tokens = case((ChatMessage.user_id.isnot(None), input_tokens), else_=0)
+            output_tokens = case((ChatMessage.user_id.isnot(None), output_tokens), else_=0)
+
             stmt = select(
                 ChatMessage.user_id,
                 func.coalesce(func.sum(input_tokens), 0).label('input_tokens'),
@@ -953,8 +813,6 @@ class ChatMessageTable:
                 func.count(ChatMessage.id).label('message_count'),
             ).filter(
                 ChatMessage.role == 'assistant',
-                ChatMessage.user_id.isnot(None),
-                ChatMessage.usage.isnot(None),
             )
 
             if start_date:
@@ -1031,7 +889,7 @@ class ChatMessageTable:
                     day_stmt = day_stmt.filter(ChatMessage.created_at >= start_date)
                 if end_date:
                     day_stmt = day_stmt.filter(ChatMessage.created_at <= end_date)
-                day_result = await db.execute(day_stmt)
+                day_result = await db.execute(day_stmt.where(ChatMessage.created_at > 0))
                 active_days = {_date_key(row.created_at, tz) for row in day_result.all()}
 
             input_total = int(token_result.input_tokens or 0)
@@ -1057,7 +915,7 @@ class ChatMessageTable:
             result = await db.execute(
                 select(func.min(ChatMessage.created_at)).filter(
                     ChatMessage.user_id == user_id,
-                    ChatMessage.created_at.isnot(None),
+                    ChatMessage.created_at > 0,
                 )
             )
             value = result.scalar()
@@ -1091,7 +949,7 @@ class ChatMessageTable:
                 ChatMessage.created_at <= end_date,
             )
 
-            result = await db.execute(stmt)
+            result = await db.execute(stmt.where(ChatMessage.created_at > 0))
             daily: dict[str, dict] = {}
             for row in result.all():
                 date = _date_key(row.created_at, tz)
@@ -1257,20 +1115,43 @@ class ChatMessageTable:
             result = await db.execute(stmt)
             return {row.chat_id: row.count for row in result.all()}
 
-    async def get_daily_message_counts_by_model(
+    async def get_usage_over_time_by_model(
         self,
         start_date: Optional[int] = None,
         end_date: Optional[int] = None,
         group_id: Optional[str] = None,
         db: Optional[AsyncSession] = None,
+        granularity: str = 'daily',
+        metric: str = 'messages',
+        bucket_offset: int = 0,
     ) -> dict[str, dict[str, int]]:
-        """Get message counts grouped by day and model."""
-        async with get_async_db_context(db) as db:
-            from datetime import datetime, timedelta
+        """Get message counts or total tokens grouped by time bucket and model."""
+        bucket_minutes = {'10m': 10, 'hourly': 60, '3h': 180, '6h': 360, 'daily': 1440}[granularity]
+        date_format = '%Y-%m-%d' if granularity == 'daily' else '%Y-%m-%d %H:%M'
+        step = timedelta(minutes=bucket_minutes)
 
+        def bucket_start(timestamp):
+            # Shift comparison events before bucketing so partial intervals align exactly.
+            date = datetime.fromtimestamp(_normalize_timestamp(timestamp) + bucket_offset)
+            minutes = date.hour * 60 + date.minute
+            minutes = minutes // bucket_minutes * bucket_minutes
+            return date.replace(hour=minutes // 60, minute=minutes % 60, second=0, microsecond=0)
+
+        async with get_async_db_context(db) as db:
             from open_webui.models.groups import group_user_memberships
 
-            stmt = select(ChatMessage.created_at, ChatMessage.model_id).filter(
+            bind = await db.connection()
+            day = _daily_usage_bucket(bind.dialect.name, bucket_offset) if granularity == 'daily' else None
+            value = literal(1)
+            if metric == 'tokens':
+                input_tokens, output_tokens = _token_columns(bind.dialect.name)
+                value = func.coalesce(input_tokens, 0) + func.coalesce(output_tokens, 0)
+
+            stmt = select(
+                day if day is not None else ChatMessage.created_at,
+                ChatMessage.model_id,
+                func.sum(value) if day is not None else value,
+            ).filter(
                 ChatMessage.role == 'assistant',
                 ChatMessage.model_id.isnot(None),
             )
@@ -1283,79 +1164,23 @@ class ChatMessageTable:
                 group_users = select(group_user_memberships([group_id], True).c.user_id).scalar_subquery()
                 stmt = stmt.filter(ChatMessage.user_id.in_(group_users))
 
-            result = await db.execute(stmt)
-            results = result.all()
+            if day is not None:
+                stmt = stmt.group_by(day, ChatMessage.model_id)
+            result = await db.execute(stmt.where(ChatMessage.created_at > 0))
+            counts: dict[str, dict[str, int]] = {}
+            for timestamp, model_id, value in result.all():
+                date_str = timestamp if day is not None else bucket_start(timestamp).strftime(date_format)
+                bucket = counts.setdefault(date_str, {})
+                bucket[model_id] = bucket.get(model_id, 0) + int(value)
 
-            # Group by date -> model -> count
-            daily_counts: dict[str, dict[str, int]] = {}
-            for timestamp, model_id in results:
-                date_str = datetime.fromtimestamp(_normalize_timestamp(timestamp)).strftime('%Y-%m-%d')
-                if date_str not in daily_counts:
-                    daily_counts[date_str] = {}
-                daily_counts[date_str][model_id] = daily_counts[date_str].get(model_id, 0) + 1
-
-            # Fill in missing days
             if start_date and end_date:
-                current = datetime.fromtimestamp(_normalize_timestamp(start_date))
-                end_dt = datetime.fromtimestamp(_normalize_timestamp(end_date))
+                current = bucket_start(start_date)
+                end_dt = datetime.fromtimestamp(_normalize_timestamp(end_date) + bucket_offset)
                 while current <= end_dt:
-                    date_str = current.strftime('%Y-%m-%d')
-                    if date_str not in daily_counts:
-                        daily_counts[date_str] = {}
-                    current += timedelta(days=1)
+                    counts.setdefault(current.strftime(date_format), {})
+                    current += step
 
-            return daily_counts
-
-    async def get_hourly_message_counts_by_model(
-        self,
-        start_date: Optional[int] = None,
-        end_date: Optional[int] = None,
-        group_id: Optional[str] = None,
-        db: Optional[AsyncSession] = None,
-    ) -> dict[str, dict[str, int]]:
-        """Get message counts grouped by hour and model."""
-        async with get_async_db_context(db) as db:
-            from datetime import datetime, timedelta
-
-            from open_webui.models.groups import group_user_memberships
-
-            stmt = select(ChatMessage.created_at, ChatMessage.model_id).filter(
-                ChatMessage.role == 'assistant',
-                ChatMessage.model_id.isnot(None),
-            )
-
-            if start_date:
-                stmt = stmt.filter(ChatMessage.created_at >= start_date)
-            if end_date:
-                stmt = stmt.filter(ChatMessage.created_at <= end_date)
-            if group_id:
-                group_users = select(group_user_memberships([group_id], True).c.user_id).scalar_subquery()
-                stmt = stmt.filter(ChatMessage.user_id.in_(group_users))
-
-            result = await db.execute(stmt)
-            results = result.all()
-
-            # Group by hour -> model -> count
-            hourly_counts: dict[str, dict[str, int]] = {}
-            for timestamp, model_id in results:
-                hour_str = datetime.fromtimestamp(_normalize_timestamp(timestamp)).strftime('%Y-%m-%d %H:00')
-                if hour_str not in hourly_counts:
-                    hourly_counts[hour_str] = {}
-                hourly_counts[hour_str][model_id] = hourly_counts[hour_str].get(model_id, 0) + 1
-
-            # Fill in missing hours
-            if start_date and end_date:
-                current = datetime.fromtimestamp(_normalize_timestamp(start_date)).replace(
-                    minute=0, second=0, microsecond=0
-                )
-                end_dt = datetime.fromtimestamp(_normalize_timestamp(end_date))
-                while current <= end_dt:
-                    hour_str = current.strftime('%Y-%m-%d %H:00')
-                    if hour_str not in hourly_counts:
-                        hourly_counts[hour_str] = {}
-                    current += timedelta(hours=1)
-
-            return hourly_counts
+            return counts
 
 
 ChatMessages = ChatMessageTable()

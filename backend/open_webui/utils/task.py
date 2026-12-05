@@ -66,6 +66,7 @@ async def prompt_template(template: str, user: Optional[Any] = None) -> str:
             USER_VARIABLES = {
                 'name': str(user.get('name')),
                 'email': str(user.get('email')),
+                'role': str(user.get('role')),
                 'location': str(user_info.get('location')),
                 'bio': str(user.get('bio')),
                 'gender': str(user.get('gender')),
@@ -77,7 +78,7 @@ async def prompt_template(template: str, user: Optional[Any] = None) -> str:
     # Get the current date
     current_date = datetime.now()
 
-    # Format the date to YYYY-MM-DD
+    # YYYY-MM-DD: one date format, fewer international incidents.
     formatted_date = current_date.strftime('%Y-%m-%d')
     formatted_time = current_date.strftime('%I:%M:%S %p')
     formatted_weekday = current_date.strftime('%A')
@@ -89,6 +90,7 @@ async def prompt_template(template: str, user: Optional[Any] = None) -> str:
 
     template = template.replace('{{USER_NAME}}', USER_VARIABLES.get('name', 'Unknown'))
     template = template.replace('{{USER_EMAIL}}', USER_VARIABLES.get('email', 'Unknown'))
+    template = template.replace('{{USER_ROLE}}', USER_VARIABLES.get('role', 'Unknown'))
     template = template.replace('{{USER_BIO}}', USER_VARIABLES.get('bio', 'Unknown'))
     template = template.replace('{{USER_GENDER}}', USER_VARIABLES.get('gender', 'Unknown'))
     template = template.replace('{{USER_BIRTH_DATE}}', USER_VARIABLES.get('birth_date', 'Unknown'))
@@ -295,14 +297,15 @@ async def rag_template(template: str, context: str, query: str):
     return template
 
 
-async def title_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
-    prompt = get_last_user_message(messages)
-    template = replace_prompt_variable(template, prompt)
+async def render_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
+    """Fill {{prompt}}, {{MESSAGES}} and user variables in a task template."""
+    template = replace_prompt_variable(template, get_last_user_message(messages) or '')
     template = replace_messages_variable(template, messages)
+    return await prompt_template(template, user)
 
-    template = await prompt_template(template, user)
 
-    return template
+async def title_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
+    return await render_template(template, messages, user)
 
 
 async def follow_up_generation_template(
@@ -359,21 +362,11 @@ def parse_follow_ups(content: str, max_count: int = 5) -> list[str]:
 
 
 async def tags_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
-    prompt = get_last_user_message(messages)
-    template = replace_prompt_variable(template, prompt)
-    template = replace_messages_variable(template, messages)
-
-    template = await prompt_template(template, user)
-    return template
+    return await render_template(template, messages, user)
 
 
 async def image_prompt_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
-    prompt = get_last_user_message(messages)
-    template = replace_prompt_variable(template, prompt)
-    template = replace_messages_variable(template, messages)
-
-    template = await prompt_template(template, user)
-    return template
+    return await render_template(template, messages, user)
 
 
 async def emoji_generation_template(template: str, prompt: str, user: Optional[Any] = None) -> str:
@@ -399,12 +392,7 @@ async def autocomplete_generation_template(
 
 
 async def query_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
-    prompt = get_last_user_message(messages)
-    template = replace_prompt_variable(template, prompt)
-    template = replace_messages_variable(template, messages)
-
-    template = await prompt_template(template, user)
-    return template
+    return await render_template(template, messages, user)
 
 
 def moa_response_generation_template(template: str, prompt: str, responses: list[str]) -> str:

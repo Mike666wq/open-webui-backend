@@ -5,10 +5,7 @@ import sys
 from collections import ChainMap
 
 from fastapi import Request
-from open_webui.config import (
-    BYPASS_ADMIN_ACCESS_CONTROL,
-    DEFAULT_ARENA_MODEL,
-)
+from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FUNCTIONS, GLOBAL_LOG_LEVEL, REDIS_KEY_PREFIX
 from open_webui.functions import get_function_models
 from open_webui.models.access_grants import AccessGrants
@@ -188,41 +185,6 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
     if len(models) == 0:
         return await load_provider_models(request, user, refresh=refresh)
 
-    # Add arena models
-    if config.get('evaluation.arena.enable'):
-        arena_models = []
-        arena_config = config.get('evaluation.arena.models') or []
-        if len(arena_config) > 0:
-            arena_models = [
-                {
-                    'id': model['id'],
-                    'name': model['name'],
-                    'info': {
-                        'meta': model['meta'],
-                    },
-                    'object': 'model',
-                    'created': 0,
-                    'owned_by': 'arena',
-                    'arena': True,
-                }
-                for model in arena_config
-            ]
-        else:
-            # Add default arena model
-            arena_models = [
-                {
-                    'id': DEFAULT_ARENA_MODEL['id'],
-                    'name': DEFAULT_ARENA_MODEL['name'],
-                    'info': {
-                        'meta': DEFAULT_ARENA_MODEL['meta'],
-                    },
-                    'object': 'model',
-                    'created': 0,
-                    'owned_by': 'arena',
-                    'arena': True,
-                }
-            ]
-        models = models + arena_models
 
     # One query per type: the global sets are subsets of the active sets, so
     # deriving them from the same rows halves the function-table queries.
@@ -678,3 +640,11 @@ async def get_filtered_models(models, user, db=None):
         return filtered_models + provider_models
     else:
         return models + provider_models
+
+
+async def add_tether_model(request: Request, user, model_id, models=None):
+    """`models` (default: the shared models), plus the user's own model `model_id` when it is one."""
+    models = request.app.state.MODELS if models is None else models
+    tether_model = await openai.get_tether_model(request, user, model_id)
+    # dict(...items()) is one HGETALL on a Redis-backed pool.
+    return {**dict(models.items()), model_id: tether_model} if tether_model else models

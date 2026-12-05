@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Reuse the matching official runtime dependencies; our Python source and the
 # verified DIY frontend are complete replacements, not overlays of old files.
-FROM ghcr.io/open-webui/open-webui:v0.12.2@sha256:10e6a78ba2d172493460a9e8a92c496aaa7a64dc4d26d622a2e95e0c736081c9
+FROM ghcr.io/open-webui/open-webui:v0.13.5@sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22
 
 # Document extraction runtime: LibreOffice is required for legacy .ppt/.doc
 # conversion by unstructured; the wrapper gives every conversion its own HOME
