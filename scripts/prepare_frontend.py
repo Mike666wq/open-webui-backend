@@ -16,8 +16,8 @@ import urllib.request
 from frontend_archive import extract_archive, read_json, verify_directory
 
 REPOSITORY = 'Mike666wq/open-webui-frontend'
-UPSTREAM_VERSION = '0.12.2'
-UPSTREAM_COMMIT = '6a18585ff4c2e5f6805f682222cfbc46dc669ef8'
+UPSTREAM_VERSION = '0.13.5'
+UPSTREAM_COMMIT = '926f826eaef6179c092a936eede6c7363e425975'
 MAX_ARCHIVE_BYTES = 1024**3
 DOWNLOAD_CHUNK_BYTES = 1024**2
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
