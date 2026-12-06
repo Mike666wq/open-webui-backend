@@ -327,6 +327,78 @@ def _create_async_engine(*args, **kwargs):
     return create_async_engine(*args, **_json_codec_kwargs(kwargs))
 
 
+def _apply_sqlite_pragmas(dbapi_connection):
+    """Apply all configured SQLite PRAGMAs to a raw DBAPI connection."""
+    # SQLite LIKE folds ASCII only; SQLAlchemy SQLite ILIKE compiles to lower(x) LIKE lower(?).
+    compiled_patterns = {}
+
+    def like(pattern, value, escape=None):
+        if pattern is None or value is None:
+            return None
+
+        pattern = str(pattern).lower()
+        escape = str(escape).lower() if escape is not None else None
+        key = (pattern, escape)
+        compiled = compiled_patterns.get(key)
+        if compiled is False:
+            return False
+        if compiled is None:
+            segments = ['']
+            escaped = False
+            for char in pattern:
+                if escape and not escaped and char == escape:
+                    escaped = True
+                    continue
+                if not escaped and char == '%':
+                    segments.append('')
+                else:
+                    segments[-1] += '.' if not escaped and char == '_' else re.escape(char)
+                escaped = False
+            if escaped:
+                compiled = False
+                if len(compiled_patterns) >= 512:
+                    compiled_patterns.clear()
+                compiled_patterns[key] = compiled
+                return False
+            # Atomic groups pin each middle segment to its first match, so '%' never backtracks.
+            regex = segments[0] + ''.join(f'(?>.*?{segment})' for segment in segments[1:-1])
+            if len(segments) > 1:
+                regex += '.*' + segments[-1]
+            compiled = re.compile(regex, re.DOTALL)
+            if len(compiled_patterns) >= 512:
+                compiled_patterns.clear()
+            compiled_patterns[key] = compiled
+
+        return compiled.fullmatch(str(value).lower()) is not None
+
+    dbapi_connection.create_function('like', 2, like, deterministic=True)
+    dbapi_connection.create_function('like', 3, like, deterministic=True)
+    cursor = dbapi_connection.cursor()
+    if DATABASE_ENABLE_SQLITE_WAL:
+        cursor.execute('PRAGMA journal_mode=WAL')
+    else:
+        cursor.execute('PRAGMA journal_mode=DELETE')
+
+    # Each PRAGMA is skipped when its env var is empty, allowing opt-out.
+    if DATABASE_SQLITE_PRAGMA_SYNCHRONOUS:
+        cursor.execute(f'PRAGMA synchronous={DATABASE_SQLITE_PRAGMA_SYNCHRONOUS}')
+    if DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT:
+        cursor.execute(f'PRAGMA busy_timeout={DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT}')
+    if DATABASE_SQLITE_PRAGMA_CACHE_SIZE:
+        cursor.execute(f'PRAGMA cache_size={DATABASE_SQLITE_PRAGMA_CACHE_SIZE}')
+    if DATABASE_SQLITE_PRAGMA_TEMP_STORE:
+        cursor.execute(f'PRAGMA temp_store={DATABASE_SQLITE_PRAGMA_TEMP_STORE}')
+    if DATABASE_SQLITE_PRAGMA_MMAP_SIZE:
+        cursor.execute(f'PRAGMA mmap_size={DATABASE_SQLITE_PRAGMA_MMAP_SIZE}')
+    if DATABASE_SQLITE_PRAGMA_JOURNAL_SIZE_LIMIT:
+        cursor.execute(f'PRAGMA journal_size_limit={DATABASE_SQLITE_PRAGMA_JOURNAL_SIZE_LIMIT}')
+    cursor.close()
+
+def apply_sqlite_pragmas(dbapi_connection) -> None:
+    """Apply the application's SQLite PRAGMAs to any connection."""
+    _apply_sqlite_pragmas(dbapi_connection)
+
+
 # Sync engine (used only for: startup migrations, config loading,
 #              Alembic, peewee migration, health checks)
 
@@ -376,73 +448,6 @@ if SQLALCHEMY_DATABASE_URL.startswith('sqlite+sqlcipher://'):
 
 elif 'sqlite' in SQLALCHEMY_DATABASE_URL:
     engine = _create_engine(SQLALCHEMY_DATABASE_URL, connect_args={'check_same_thread': False})
-
-    def _apply_sqlite_pragmas(dbapi_connection):
-        """Apply all configured SQLite PRAGMAs to a raw DBAPI connection."""
-        # SQLite LIKE folds ASCII only; SQLAlchemy SQLite ILIKE compiles to lower(x) LIKE lower(?).
-        compiled_patterns = {}
-
-        def like(pattern, value, escape=None):
-            if pattern is None or value is None:
-                return None
-
-            pattern = str(pattern).lower()
-            escape = str(escape).lower() if escape is not None else None
-            key = (pattern, escape)
-            compiled = compiled_patterns.get(key)
-            if compiled is False:
-                return False
-            if compiled is None:
-                segments = ['']
-                escaped = False
-                for char in pattern:
-                    if escape and not escaped and char == escape:
-                        escaped = True
-                        continue
-                    if not escaped and char == '%':
-                        segments.append('')
-                    else:
-                        segments[-1] += '.' if not escaped and char == '_' else re.escape(char)
-                    escaped = False
-                if escaped:
-                    compiled = False
-                    if len(compiled_patterns) >= 512:
-                        compiled_patterns.clear()
-                    compiled_patterns[key] = compiled
-                    return False
-                # Atomic groups pin each middle segment to its first match, so '%' never backtracks.
-                regex = segments[0] + ''.join(f'(?>.*?{segment})' for segment in segments[1:-1])
-                if len(segments) > 1:
-                    regex += '.*' + segments[-1]
-                compiled = re.compile(regex, re.DOTALL)
-                if len(compiled_patterns) >= 512:
-                    compiled_patterns.clear()
-                compiled_patterns[key] = compiled
-
-            return compiled.fullmatch(str(value).lower()) is not None
-
-        dbapi_connection.create_function('like', 2, like, deterministic=True)
-        dbapi_connection.create_function('like', 3, like, deterministic=True)
-        cursor = dbapi_connection.cursor()
-        if DATABASE_ENABLE_SQLITE_WAL:
-            cursor.execute('PRAGMA journal_mode=WAL')
-        else:
-            cursor.execute('PRAGMA journal_mode=DELETE')
-
-        # Each PRAGMA is skipped when its env var is empty, allowing opt-out.
-        if DATABASE_SQLITE_PRAGMA_SYNCHRONOUS:
-            cursor.execute(f'PRAGMA synchronous={DATABASE_SQLITE_PRAGMA_SYNCHRONOUS}')
-        if DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT:
-            cursor.execute(f'PRAGMA busy_timeout={DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT}')
-        if DATABASE_SQLITE_PRAGMA_CACHE_SIZE:
-            cursor.execute(f'PRAGMA cache_size={DATABASE_SQLITE_PRAGMA_CACHE_SIZE}')
-        if DATABASE_SQLITE_PRAGMA_TEMP_STORE:
-            cursor.execute(f'PRAGMA temp_store={DATABASE_SQLITE_PRAGMA_TEMP_STORE}')
-        if DATABASE_SQLITE_PRAGMA_MMAP_SIZE:
-            cursor.execute(f'PRAGMA mmap_size={DATABASE_SQLITE_PRAGMA_MMAP_SIZE}')
-        if DATABASE_SQLITE_PRAGMA_JOURNAL_SIZE_LIMIT:
-            cursor.execute(f'PRAGMA journal_size_limit={DATABASE_SQLITE_PRAGMA_JOURNAL_SIZE_LIMIT}')
-        cursor.close()
 
     def on_connect(dbapi_connection, connection_record):
         _apply_sqlite_pragmas(dbapi_connection)

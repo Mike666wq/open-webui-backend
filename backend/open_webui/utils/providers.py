@@ -1181,17 +1181,26 @@ async def _refresh_catalog_background(connection_id, user, expected):
         log.info('Provider catalog background refresh failed for %s', connection_id)
 
 
-def _schedule_catalog_refresh(connection: ProviderConnection, user, stamp: str) -> None:
+async def _schedule_catalog_refresh(connection: ProviderConnection, user, stamp: str) -> None:
     """Refresh the candidate pool in the background, coalesced per connection."""
     key = (connection.id, user.id)
-    if key not in _catalog_refresh_tasks or _catalog_refresh_tasks[key].done():
-        task = asyncio.create_task(_refresh_catalog_background(connection.id, user, stamp))
-        _catalog_refresh_tasks[key] = task
-        task.add_done_callback(
-            lambda done: (
-                _catalog_refresh_tasks.pop(key, None) if _catalog_refresh_tasks.get(key) is done else None
-            )
-        )
+    existing = _catalog_refresh_tasks.get(key)
+    if existing is not None and not existing.done():
+        return
+
+    task = asyncio.create_task(_refresh_catalog_background(connection.id, user, stamp))
+    _catalog_refresh_tasks[key] = task
+    task.add_done_callback(
+        lambda done: (_catalog_refresh_tasks.pop(key, None) if _catalog_refresh_tasks.get(key) is done else None)
+    )
+
+
+async def drain_catalog_refresh_tasks(timeout: float = 10.0) -> None:
+    """Wait for in-flight catalog refreshes so shutdown returns their sessions."""
+    pending = [task for task in _catalog_refresh_tasks.values() if not task.done()]
+    _catalog_refresh_tasks.clear()
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
 
 
 async def visible_connection_models(connection: ProviderConnection, user, db: AsyncSession) -> list[dict]:
@@ -1206,7 +1215,7 @@ async def visible_connection_models(connection: ProviderConnection, user, db: As
         fresh = isinstance(entry, dict) and entry.get('fingerprint') == stamp and isinstance(entry.get('models'), list)
         age = time.time() - max(entry.get('updated_at', 0), (entry.get('error') or {}).get('at', 0))
         if not fresh or age >= CATALOG_TTL:
-            _schedule_catalog_refresh(connection, user, stamp)
+            await _schedule_catalog_refresh(connection, user, stamp)
         return await connection_models(connection, db)
     entry = (connection.config or {}).get('_models_by_user', {}).get(user.id, {})
     stamp = catalog_fingerprint(connection)
@@ -1233,7 +1242,7 @@ async def visible_connection_models(connection: ProviderConnection, user, db: As
         entry = snapshot
     if isinstance(entry, dict) and entry.get('fingerprint') == stamp and isinstance(entry.get('models'), list):
         if time.time() - max(entry.get('updated_at', 0), (entry.get('error') or {}).get('at', 0)) >= CATALOG_TTL:
-            _schedule_catalog_refresh(connection, user, stamp)
+            await _schedule_catalog_refresh(connection, user, stamp)
         return [normalize_model(connection, model) for model in entry['models']]
     # Upgrade existing owner catalogs without a network dependency. Other users
     # never inherit an owner's per-user discovery snapshot.

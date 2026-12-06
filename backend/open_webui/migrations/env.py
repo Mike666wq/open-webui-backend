@@ -9,14 +9,19 @@ import logging.config
 import alembic.context
 from alembic.runtime.migration import MigrationContext
 from open_webui.env import DATABASE_PASSWORD, DATABASE_SCHEMA, DATABASE_URL, GLOBAL_LOG_LEVEL, LOG_FORMAT
-from open_webui.internal.db import enable_iam_token_auth, extract_ssl_params_from_url, reattach_ssl_params_to_url
+from open_webui.internal.db import (
+    apply_sqlite_pragmas,
+    enable_iam_token_auth,
+    extract_ssl_params_from_url,
+    reattach_ssl_params_to_url,
+)
 from open_webui.models.auths import Auth
 from open_webui.models.calendar import Calendar, CalendarEvent, CalendarEventAttendee  # noqa: F401
 from open_webui.models.chat_messages import ChatMessage  # noqa: F401
 from open_webui.models.chats import Chat  # noqa: F401
 from open_webui.models.comments import Comment, CommentReaction  # noqa: F401
 from open_webui.models.notifications import Notification  # noqa: F401
-from sqlalchemy import create_engine, engine_from_config, inspect, pool
+from sqlalchemy import create_engine, engine_from_config, event, inspect, pool
 
 alembic_config = alembic.context.config
 if alembic_config.config_file_name:
@@ -76,6 +81,11 @@ def _get_engine_connectable():
 def run_migrations_online() -> None:
     """Execute migrations against a live database connection."""
     live_connectable = _get_engine_connectable()
+    if live_connectable.dialect.name == 'sqlite':
+        # The migration engine is built separately from the application engine,
+        # so it needs the same busy_timeout/WAL pragmas; otherwise its writes
+        # fail immediately when the application holds the lock.
+        event.listen(live_connectable, 'connect', lambda conn, record: apply_sqlite_pragmas(conn))
     enable_iam_token_auth(live_connectable)
     with live_connectable.connect() as live_connection:
         if DATABASE_SCHEMA and live_connection.dialect.name == 'postgresql':
