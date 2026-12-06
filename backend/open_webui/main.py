@@ -554,6 +554,15 @@ async def lifespan(app: FastAPI):
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
 
+    # A catalog refresh holds a database session until it finishes; wait for the
+    # in-flight ones before the connection pool is torn down.
+    from open_webui.utils.providers import drain_catalog_refresh_tasks
+
+    try:
+        await drain_catalog_refresh_tasks()
+    except Exception:
+        log.exception('Failed to drain provider catalog refreshes')
+
     # Wait for background knowledge-indexing tasks before cancelling any worker,
     # so a restart cannot drop an in-flight vectorization.
     from open_webui.utils.knowledge_indexing import drain_indexing

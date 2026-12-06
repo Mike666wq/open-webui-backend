@@ -1,6 +1,14 @@
 # 上游基线迁移 0.12.2 → 0.13.5（实施报告）
 
-分支 `codex/upstream-0.13.5`（自 `origin/main` a5cb8d5 新建），未提交、未推送。工作树：161 改、75 增、15 删。
+**状态：已合并并发布。** 分支 `codex/upstream-0.13.5` 已合入 `main`（`a25bab3` Rebase onto official Open WebUI 0.13.5），线上为 `7b8589e`。
+
+| 产物 | 结果 |
+| --- | --- |
+| 前端 | `frontend-d245525037c8`，ZIP sha256 `6f55cbc9…`，manifest `fefe998f…` |
+| Android | APK v0.2.76，versionCode 200213，同 keystore `61cc7ba4…` |
+| 后端镜像 | `sha-7b8589e5` @ `sha256:90195e69…`（amd64 + arm64），冒烟 sourceCommit `d245525037c8`、6064 文件，`latest` 已提升 |
+
+发布前工作树规模：161 改、75 增、15 删。
 
 上游：`open-webui/open-webui` v0.13.5 `926f826eaef6179c092a936eede6c7363e425975`，源码包 sha256 `c4852dcc70f6621f03415b1db0e0ca10bb26cfa2eadde413545b9bb9b5fc653c`，基础镜像 `ghcr.io/open-webui/open-webui:v0.13.5@sha256:e0dc5a8b…f2a22`（`Dockerfile` 已同步）。
 
@@ -119,8 +127,43 @@
 
 ## 4. 仍被阻塞
 
-1. **`frontend.lock.json` 仍为 0.12.2**（`upstreamVersion`/`upstreamCommit`）：前端在验收中，需等新前端发布后由你更新 lock；`check_source.py` 的 `Frontend/backend compatibility mismatch` 即由此而来。把 lock 在内存里按 0.13.5 打补丁后，`check_source` 其余断言（含 Dockerfile 基础镜像、450 个 Python 文件）全部通过。
+1. ~~`frontend.lock.json` 仍为 0.12.2~~ —— **已随发布解决**：前端 `frontend-d245525037c8` 发布后 lock 指向 0.13.5，`check_source.py` 的 `Frontend/backend compatibility mismatch` 随之消失。
 2. **`chat_message_delta` 能力位未回补**：上游自带服务端 diff，前端锁到 0.13.5 后应改回整历史保存。
 3. **11 个「取 fork 再补符号」的文件**：以 F821 + 运行期缺名驱动补齐，编译与主流程可用，但不等于逐行语义等价；`routers/images.py` 保留了 fork 版，未合入 0.13.5 的 provider media/image config 新逻辑。
 4. **`chat_latency` 观测已删除**：0.13.5 流式主体结构变化，最小移植需改上游热路径，按决策表放弃。
 5. 未跑 PostgreSQL 迁移/契约套件；未提交、未推送、未部署。
+
+---
+
+# 第三轮：CI 偶发 `database is locked` 的测试隔离修复
+
+**现象**：`main` 运行 47603323831 的 `resource-lifecycle` 失败一次，7 个 error 全是 `sqlite3.OperationalError: database is locked` / `Could not refresh instance '<ProviderConnection>'`，集中在 `test_provider_custom_options.py` 与 `test_provider_registry_v2.py`；同代码在 PR 与重跑中通过。
+
+**根因**（在本机用池计数定位，非猜测）：`utils/providers.py:_schedule_catalog_refresh` 用 `asyncio.create_task` 发起后台目录刷新。任务若在它的事件循环关闭时仍停在 `get_async_db_context()` 里，其池化连接**不会归还**；这条残留连接继续持有 SQLite 的写事务（WAL 下表现为占用写锁），于是**下一个**测试模块（provider 用例在同一进程里共享一个 db 文件）撞上 `database is locked`。这解释了三件事：为什么是偶发、为什么换到 PR 就过、为什么失败的测试与自己的代码无关。
+
+本机复现证据：逐用例统计 `async_engine.pool.checkedout()`，`test_disabled_model_is_hidden_but_stays_in_the_whitelist` 等用例结束时稳定残留 2 条连接且 `_catalog_refresh_tasks` 仍有 1 个未完成任务。把 `DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT=0`（零等待，等于关闭“靠等待躲开锁”）后仍能稳定触发同类失败，说明不是超时太短，而是锁真的被残留会话持有。
+
+**改动**（无重试、无吞错）：
+
+| 文件 | 改动 |
+| --- | --- |
+| `utils/providers.py` | `_schedule_catalog_refresh` → `async def`，两个调用点 `await`（任务仍在后台跑，只是调度点可等待）；新增 `drain_catalog_refresh_tasks()`，等待在飞任务结束、清空注册表 |
+| `main.py` | shutdown 在关闭连接池前 `await drain_catalog_refresh_tasks()`（与既有 `drain_indexing()` 并列） |
+| `internal/db.py` | 把 `_apply_sqlite_pragmas` 提到模块级，并以 `apply_sqlite_pragmas` 导出（原私有名保留，复杂度告警与基线一致） |
+| `migrations/env.py` | 迁移引擎是**独立**引擎，之前没挂 pragma（`busy_timeout` 为 0，抢锁即刻失败）；现在按方言挂上同一套 `apply_sqlite_pragmas` |
+| `scripts/runtime_db_isolation.py`（新） | 给每个 `IsolatedAsyncioTestCase` 包一层 `asyncTearDown`，测试结束即 `drain_catalog_refresh_tasks()`；`PoolAwareResult` 在套件结束时报告残留连接 |
+| `scripts/test_provider_runtime.py` | 接入上面的隔离层；套件结束若有连接未归还则失败（逐条“瞬时占用”只提示，不误报） |
+| `backend/runtime_tests/test_database_isolation.py`（新） | 5 项回归：drain 等待在飞任务、drain 不吞刷新自身异常、同连接只调度一次、pragma 助手对裸连接生效、迁移引擎确实挂了 pragma |
+
+**验证**（0.13.5 venv，SQLite）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `test_provider_runtime.py` 连续 5 轮 | 每轮 exit 1 仅因 ffmpeg 缺失；`database is locked` **0**、残留连接 **0**、录像之外失败 **0**；用例数 454 |
+| 同上，`DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT=0` 连续 6 轮 | `database is locked` **0** |
+| 去掉录像模块后连续 5 轮（425→430 项） | **全绿**，`leftover=0` |
+| `run_unit_tests --layer checks` / `--layer runtime` | 77 / 0，0 失败 |
+| `test_resource_lifecycle.py` | 43 通过，exit 0 |
+| `ruff` | 8 个改动文件对 `origin/main` 基线**无新增告警** |
+
+`test_recordings.py` 的 16 项失败仍是本机无 `ffmpeg`/`ffprobe`（`authorize` 先 503），CI 镜像自带，未安装系统软件。
