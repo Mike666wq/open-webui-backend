@@ -228,6 +228,7 @@ from open_webui.tasks import (
 )  # Import from tasks.py
 from open_webui.utils import logger
 from open_webui.utils.access_control import has_permission
+from open_webui.utils.frontend_routes import FrontendRoutePolicy
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.actions import chat_action as chat_action_handler
 from open_webui.utils.asgi_middleware import AppHTTPMiddleware, BrowserCORSMiddleware
@@ -324,23 +325,35 @@ async def emit_chat_list_event(metadata: dict, chat_id: str):
 
 
 class SPAStaticFiles(StaticFiles):
+    """Only genuine frontend pages may fall back to the SPA entry point.
+
+    The fork keeps a strict page policy: a request that does not match a route
+    declared in the verified frontend manifest (or that falls under a backend
+    root) must be a 404, not index.html. This is what keeps a mistyped or
+    probing URL from being answered as a page, and it is covered by the image
+    smoke and tests/test_frontend_routes.py.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.page_policy = FrontendRoutePolicy(self.directory, os.getenv('FRONTEND_LOCK_FILE'))
+
     async def get_response(self, path: str, scope):
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except (HTTPException, StarletteHTTPException) as ex:
-            if ex.status_code == 404:
-                if path.endswith('.js'):
-                    # Return 404 for javascript files
-                    raise ex
-                else:
-                    return await super().get_response('index.html', scope)
-            else:
-                raise ex
+            if ex.status_code != 404 or not self.page_policy.is_page(path):
+                raise
+            return await super().get_response('index.html', scope)
+        if response.status_code == 404 and self.page_policy.is_page(path):
+            return await super().get_response('index.html', scope)
+        return response
 
     def file_response(
         self, full_path: str, stat_result: os.stat_result, scope: dict, status_code: int = 200
     ) -> Response:
         response = super().file_response(full_path, stat_result, scope, status_code)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
         if full_path.endswith('.html'):
             # Stale cached HTML references chunks from an older build
             response.headers['Cache-Control'] = 'no-cache'
