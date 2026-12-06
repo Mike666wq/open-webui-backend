@@ -12,6 +12,7 @@ from urllib.parse import quote
 import aiohttp
 import numpy as np
 import requests
+import tiktoken
 from fastapi import HTTPException
 from langchain_classic.retrievers import (
     ContextualCompressionRetriever,
@@ -19,9 +20,7 @@ from langchain_classic.retrievers import (
 )
 from langchain_core.documents import Document
 from open_webui.config import (
-    RAG_EMBEDDING_CONTENT_PREFIX,
     RAG_EMBEDDING_PREFIX_FIELD_NAME,
-    RAG_EMBEDDING_QUERY_PREFIX,
     VECTOR_DB,
 )
 from open_webui.constants import ERROR_MESSAGES
@@ -59,8 +58,9 @@ from open_webui.utils.access_control.files import (
     has_access_to_file,
 )
 from open_webui.utils.access_control.folders import has_folder_access
+from open_webui.utils.access_control.notes import has_note_access
 from open_webui.utils.headers import get_json_bearer_headers, include_user_info_headers
-from open_webui.utils.misc import get_content_from_message, get_message_list
+from open_webui.utils.misc import get_content_from_message, get_message_list, strict_match_mime_type
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +83,12 @@ class BM25Retriever(BaseRetriever):
 def is_youtube_url(url: str) -> bool:
     youtube_regex = r'^(https?://)?(www\.)?(youtube\.com|youtu\.be)/.+$'
     return re.match(youtube_regex, url) is not None
+
+
+async def is_media_content_type(content_type: str | None) -> bool:
+    content_type = content_type or ''
+    stt_supported = await Config.get('audio.stt.supported_content_types', [])
+    return content_type.startswith(('image/', 'video/')) or bool(strict_match_mime_type(stt_supported, content_type))
 
 
 def get_loader(request, url: str, config: dict):
@@ -125,6 +131,9 @@ def _extract_text_from_binary_response(
     if not filename or '.' not in filename:
         ext = mimetypes.guess_extension(content_type) or ''
         filename = f'download{ext}'
+    elif not mimetypes.guess_type(filename)[0] and content_type != 'application/octet-stream':
+        # The dot in names like arXiv's 1706.03762 is not an extension.
+        filename += mimetypes.guess_extension(content_type) or ''
 
     suffix = '.' + filename.split('.')[-1].lower() if '.' in filename else ''
 
@@ -215,6 +224,7 @@ async def get_content_from_url(request, url: str, *, config: dict | None = None)
             'rag.mineru_params',
             'rag.mistral_ocr_api_base_url',
             'rag.mistral_ocr_api_key',
+            'rag.mistral_ocr_params',
             'rag.mistral_ocr_use_base64',
             'rag.paddleocr_vl_base_url',
             'rag.paddleocr_vl_token',
@@ -241,17 +251,12 @@ async def get_content_from_url(request, url: str, *, config: dict | None = None)
 
 
 def _get_content_from_url_sync(request, url: str, config: dict):
-    from open_webui.retrieval.web.utils import validate_url, get_ssrf_safe_requests_session
+    from open_webui.retrieval.web.utils import WEB_LOADER_HEADERS, validate_url, get_ssrf_safe_requests_session
 
     # Validate URL before making any request (blocks private IPs, non-HTTP, filter list)
     validate_url(url)
 
-    # YouTube URLs (including youtu.be short links) should go straight to
-    # YoutubeLoader, which uses youtube-transcript-api and never needs the
-    # HTTP response body.  Probing the URL first is harmful for short URLs:
-    # youtu.be returns a 303 redirect with Content-Type: application/binary
-    # when allow_redirects=False, causing the binary-content path to run
-    # and produce empty docs → HTTP 400.
+    # Send YouTube URLs directly to YoutubeLoader; probing youtu.be can misclassify its 303 as binary.
     if is_youtube_url(url):
         loader = get_loader(request, url, config)
         docs = loader.load()
@@ -266,6 +271,9 @@ def _get_content_from_url_sync(request, url: str, config: dict):
     try:
         # Probe through the connect-time SSRF guard; bare requests.get re-resolves (DNS-rebinding gap).
         session = get_ssrf_safe_requests_session()
+        # Match the web loader's request, or sites that block unknown clients make a file look like a web page.
+        session.headers = WEB_LOADER_HEADERS
+        session.verify = config['web.loader.ssl_verification']
         response = session.get(url, stream=True, timeout=30, allow_redirects=AIOHTTP_CLIENT_ALLOW_REDIRECTS)
         response.raise_for_status()
         content_type = response.headers.get('Content-Type', '')
@@ -320,7 +328,7 @@ class VectorSearchRetriever(BaseRetriever):
         *,
         run_manager: CallbackManagerForRetrieverRun,
     ) -> list[Document]:
-        embedding = await self.embedding_function(query, RAG_EMBEDDING_QUERY_PREFIX)
+        embedding = await self.embedding_function(query, await Config.get('rag.embedding_query_prefix'))
         result = await ASYNC_VECTOR_DB_CLIENT.search(
             collection_name=self.collection_name,
             vectors=[embedding],
@@ -339,7 +347,7 @@ def query_doc(collection_name: str, query_embedding: list[float], k: int, user: 
     )
 
     if result:
-        log.info('query_doc:result %s %s', result.ids, result.metadatas)
+        log.debug('query_doc:result %s %s', result.ids, result.metadatas)
 
     return result
 
@@ -350,7 +358,7 @@ def get_doc(collection_name: str, user: UserModel = None):
         result = get_vector_db_client().get(collection_name=collection_name)
 
         if result:
-            log.info('query_doc:result %s %s', result.ids, result.metadatas)
+            log.debug('query_doc:result %s %s', result.ids, result.metadatas)
 
         return result
     except Exception as e:
@@ -432,7 +440,7 @@ async def query_doc_with_native_hybrid_search(
 
         query_vectors = []
         if hybrid_bm25_weight < 1:
-            query_vectors = [await embedding_function(query, RAG_EMBEDDING_QUERY_PREFIX)]
+            query_vectors = [await embedding_function(query, await Config.get('rag.embedding_query_prefix'))]
 
         result = await ASYNC_VECTOR_DB_CLIENT.hybrid_search(
             collection_name=collection_name,
@@ -600,7 +608,7 @@ async def query_doc_with_hybrid_search(
         'metadatas': [metadatas],
     }
 
-    log.info('query_doc_with_hybrid_search:result %s %s', result['metadatas'], result['distances'])
+    log.debug('query_doc_with_hybrid_search:result %s %s', result['metadatas'], result['distances'])
     return result
 
 
@@ -695,6 +703,7 @@ async def query_collection(
 ) -> dict:
     config = await Config.get_many(
         'rag.enable_hybrid_search',
+        'rag.embedding_query_prefix',
         'rag.top_k_reranker',
         'rag.relevance_threshold',
         'rag.hybrid_bm25_weight',
@@ -748,7 +757,7 @@ async def query_collection(
         return {'distances': [[]], 'documents': [[]], 'metadatas': [[]]}
 
     # Generate all query embeddings (in one call)
-    query_embeddings = await embedding_function(queries, prefix=RAG_EMBEDDING_QUERY_PREFIX)
+    query_embeddings = await embedding_function(queries, prefix=config['rag.embedding_query_prefix'])
     log.debug('query_collection: processing %s queries across %s collections', len(queries), len(collection_names))
 
     task_results = await asyncio.gather(
@@ -813,11 +822,7 @@ async def query_collection_with_hybrid_search(
         if native_task_results and all(result is not None for result in native_task_results):
             return merge_and_sort_query_results(native_task_results, k=k)
 
-    # Fetch every collection's contents once up front so the
-    # per-query/per-document loop below can reuse them. Each fetch
-    # offloads to a worker thread, so run them concurrently with
-    # `asyncio.gather` instead of awaiting them serially — otherwise
-    # latency scales linearly with `len(collection_names)`.
+    # Fetch collections concurrently once, then reuse the results across queries and documents.
     log.debug(
         'query_collection_with_hybrid_search: prefetching %d collections',
         len(collection_names),
@@ -1287,6 +1292,45 @@ def _is_safe_collection_name(name: str) -> bool:
     return isinstance(name, str) and bool(_SAFE_COLLECTION_NAME_RE.match(name))
 
 
+def resolve_collection_names(collection_name: str) -> set[str]:
+    """Names that may share a vector collection after backend normalization."""
+    normalized_name = collection_name.lower().replace('_', '-').strip('-')
+    collection_names = {normalized_name}
+    # Weaviate prepends C to digit-leading names, so both spellings can reach the same collection.
+    if normalized_name[:1].isdigit():
+        collection_names.add(f'c{normalized_name}')
+    elif normalized_name.startswith('c') and normalized_name[1:2].isdigit():
+        collection_names.add(normalized_name[1:])
+    return collection_names
+
+
+async def has_access_to_collection(collection_name: str, user: UserModel, access_type: str) -> bool:
+    """Require access to every recognized collection, preserving the policy for unknown names."""
+    has_authorized_collection = False
+    for resolved_name in resolve_collection_names(collection_name):
+        if resolved_name == 'knowledge-bases':
+            return False
+        if resolved_name.startswith('file-'):
+            has_access = await has_access_to_file(
+                file_id=resolved_name[len('file-') :], access_type=access_type, user=user
+            )
+        elif resolved_name.startswith('user-memory-'):
+            has_access = resolved_name == f'user-memory-{user.id}'
+        elif resolved_name.startswith('web-search-'):
+            has_access = resolved_name.startswith(f'web-search-{user.id}-')
+        else:
+            has_access = await Knowledges.check_access_by_user_id(resolved_name, user.id, permission=access_type)
+            if not has_access and not await Knowledges.get_knowledge_by_id(resolved_name):
+                continue
+
+        # A denied collection must win even when another name is authorized or unscoped names are enabled.
+        if not has_access:
+            return False
+        has_authorized_collection = True
+
+    return has_authorized_collection or ENABLE_RETRIEVAL_UNSCOPED_COLLECTIONS
+
+
 async def filter_accessible_collections(
     collection_names: set[str],
     user: UserModel,
@@ -1308,6 +1352,8 @@ async def filter_accessible_collections(
                           ENABLE_RETRIEVAL_UNSCOPED_COLLECTIONS is True,
                           the name is treated as a legacy/ephemeral
                           collection and allowed.
+
+    Access to every recognized collection is required; unknown names do not override a denial.
     """
     # Applied before the admin bypass — malformed names should never reach the vector store.
     safe_names = {n for n in collection_names if _is_safe_collection_name(n)}
@@ -1356,8 +1402,26 @@ async def filter_accessible_collections(
 
 
 def filter_source_metadata(metadata: dict) -> dict:
-    """Keep only the chunk metadata keys the operator allowed the model to see."""
-    return {key: metadata[key] for key in RAG_SOURCE_METADATA_KEYS if metadata.get(key) is not None}
+    """Keep allowed metadata; expose uploaded-file pages as 1-based for the model."""
+    result = {key: metadata[key] for key in RAG_SOURCE_METADATA_KEYS if metadata.get(key) is not None}
+    if metadata.get('file_id') and not metadata.get('external'):
+        page = result.get('page')
+        if type(page) is float and page.is_integer():
+            page = int(page)
+        if type(page) is int and page >= 0:
+            result['page'] = page + 1
+    return result
+
+
+TIKTOKEN_DISALLOWED_SPECIAL = ()
+
+
+def is_full_text(content: str, config: dict) -> bool:
+    threshold = config.get('rag.full_context_char_threshold') or 0
+    if threshold and config.get('rag.full_text_threshold_type') == 'token':
+        encoding = tiktoken.get_encoding(config['rag.tiktoken_encoding_name'])
+        return 0 < len(encoding.encode(content, disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL)) <= threshold
+    return 0 < len(content) <= threshold
 
 
 async def get_sources_from_items(
@@ -1376,7 +1440,13 @@ async def get_sources_from_items(
 ):
     log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
 
-    bypass_embedding_and_retrieval = await Config.get('rag.bypass_embedding_and_retrieval')
+    context_config = await Config.get_many(
+        'rag.bypass_embedding_and_retrieval',
+        'rag.full_context_char_threshold',
+        'rag.full_text_threshold_type',
+        'rag.tiktoken_encoding_name',
+    )
+    bypass_embedding_and_retrieval = context_config.get('rag.bypass_embedding_and_retrieval')
     extracted_collections = []
     query_results = []
     folder_items = set()
@@ -1405,7 +1475,8 @@ async def get_sources_from_items(
             # Raw Text
             # Used during temporary chat file uploads or web page & youtube attachements
 
-            if item.get('context') == 'full':
+            content = (item.get('file') or {}).get('data', {}).get('content') or ''
+            if item.get('context') == 'full' or await asyncio.to_thread(is_full_text, content, context_config):
                 if item.get('file'):
                     # if item has file data, use it
                     query_result = {
@@ -1435,20 +1506,23 @@ async def get_sources_from_items(
             # Note Attached
             note = await Notes.get_note_by_id(item.get('id'))
 
-            if note and (
-                user.role == 'admin'
-                or note.user_id == user.id
-                or await AccessGrants.has_access(
-                    user_id=user.id,
-                    resource_type='note',
-                    resource_id=note.id,
-                    permission='read',
-                )
-            ):
+            if note and (user.role == 'admin' or await has_note_access(user.id, note, 'read')):
                 # User has access to the note
                 query_result = {
-                    'documents': [[note.data.get('content', {}).get('md', '')]],
-                    'metadatas': [[{'file_id': note.id, 'name': note.title}]],
+                    'documents': [[page['content'].get('md', '') for page in note.data['pages']]],
+                    'metadatas': [
+                        [
+                            {
+                                'file_id': note.id,
+                                'note_id': note.id,
+                                'page_id': page['id'],
+                                'parent_id': page.get('parent_id'),
+                                'name': f'{note.title} / {page["title"]}',
+                                'source': f'/notes/{note.id}?page={page["id"]}',
+                            }
+                            for page in note.data['pages']
+                        ]
+                    ],
                 }
 
         elif item.get('type') == 'chat':
@@ -1566,35 +1640,14 @@ async def get_sources_from_items(
 
                 else:
                     if item.get('context') == 'full' or bypass_embedding_and_retrieval:
-                        if knowledge_base and (
-                            user.role == 'admin'
-                            or knowledge_base.user_id == user.id
-                            or await AccessGrants.has_access(
-                                user_id=user.id,
-                                resource_type='knowledge',
-                                resource_id=knowledge_base.id,
-                                permission='read',
-                            )
-                            or ('collection', item.get('id')) in folder_items
-                        ):
-                            files = await Knowledges.get_files_by_id(knowledge_base.id)
-
-                            documents = []
-                            metadatas = []
-                            for file in files:
-                                documents.append(file.data.get('content', ''))
-                                metadatas.append(
-                                    {
-                                        'file_id': file.id,
-                                        'name': file.filename,
-                                        'source': file.filename,
-                                    }
-                                )
-
-                            query_result = {
-                                'documents': [documents],
-                                'metadatas': [metadatas],
-                            }
+                        files = await Knowledges.get_files_by_id(knowledge_base.id)
+                        documents = [(file.data or {}).get('content') or '' for file in files]
+                        query_result = {
+                            'documents': [documents],
+                            'metadatas': [
+                                [{'file_id': file.id, 'name': file.filename, 'source': file.filename} for file in files]
+                            ],
+                        }
                     else:
                         if item.get('legacy'):
                             if BYPASS_RETRIEVAL_ACCESS_CONTROL:
@@ -1817,9 +1870,11 @@ class RerankCompressor(BaseDocumentCompressor):
         if reranking:
             scores = await asyncio.to_thread(self.reranking_function, query, documents)
         else:
-            query_embedding = await self.embedding_function(query, RAG_EMBEDDING_QUERY_PREFIX)
+            query_embedding = await self.embedding_function(query, await Config.get('rag.embedding_query_prefix'))
             doc_texts = [doc.page_content for doc in documents]
-            document_embedding = await self.embedding_function(doc_texts, RAG_EMBEDDING_CONTENT_PREFIX)
+            document_embedding = await self.embedding_function(
+                doc_texts, await Config.get('rag.embedding_content_prefix')
+            )
             scores = cosine_similarity(query_embedding, document_embedding)
 
         if scores is not None:
@@ -1846,3 +1901,6 @@ class RerankCompressor(BaseDocumentCompressor):
         else:
             log.warning('No valid scores found, check your reranking function. Returning original documents.')
             return documents
+
+
+TIKTOKEN_DISALLOWED_SPECIAL = ()

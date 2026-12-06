@@ -30,11 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
 
-####################
 # UserGroup DB Schema
-# Let none who belong to this house be turned away,
-# and let the covenant hold for every member.
-####################
 
 
 class Group(Base):
@@ -102,9 +98,7 @@ class GroupMemberModel(BaseModel):
     updated_at: Optional[int] = None  # timestamp in epoch
 
 
-####################
 # Forms
-####################
 
 
 class GroupResponse(GroupModel):
@@ -128,6 +122,14 @@ class GroupForm(BaseModel):
     description: str
     permissions: Optional[dict] = None
     data: Optional[dict] = None
+
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError('Group name cannot be empty.')
+        return name
 
     @field_validator('data')
     @classmethod
@@ -253,13 +255,12 @@ async def refresh_group_sessions(user_ids):
         return
     # Import lazily to avoid models/socket import cycles. A committed write must not
     # be reported as failed just because a client has already disconnected.
-    from open_webui.socket.main import disconnect_user_sessions
+    from open_webui.socket.main import disconnect_sessions_for_users
 
-    for user_id in set(user_ids):
-        try:
-            await disconnect_user_sessions(user_id, refresh_access=True)
-        except Exception:
-            log.exception('Unable to refresh group access for user %s', user_id)
+    try:
+        await disconnect_sessions_for_users(user_ids, refresh_access=True)
+    except Exception:
+        log.exception('Unable to refresh group access for %s user(s)', len(user_ids))
 
 
 async def validate_parent(db, group_id, parent_id):
@@ -357,6 +358,10 @@ class GroupTable:
                             stmt = stmt.filter(anyone_can_share)
                     else:
                         stmt = stmt.filter(and_(Group.data.isnot(None), json_share_lower == 'false'))
+                        if member_id:
+                            stmt = stmt.filter(
+                                Group.id.in_(select(user_group_memberships([member_id], True).c.group_id))
+                            )
 
                 else:
                     # Only apply member_id filter when share filter is NOT present

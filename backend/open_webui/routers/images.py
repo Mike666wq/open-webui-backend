@@ -53,6 +53,7 @@ from open_webui.utils.providers import (
 from open_webui.utils.session_pool import get_session
 from PIL import Image, ImageOps
 from pydantic import BaseModel
+from open_webui.retrieval.web.utils import assert_identity_encoding
 
 log = logging.getLogger(__name__)
 
@@ -1496,3 +1497,130 @@ async def image_edits(
             error = e.message
 
         raise HTTPException(status_code=400, detail=ERROR_MESSAGES.DEFAULT(error))
+
+
+def get_image_data_url(data: bytes) -> str:
+    """Validate image bytes and encode them with their detected MIME type."""
+    with Image.open(io.BytesIO(data)) as image:
+        if image.format not in {'PNG', 'JPEG', 'MPO', 'WEBP', 'GIF'}:
+            raise ValueError('Image must be PNG, JPEG, WebP, or GIF.')
+        if image.width * image.height > 25_000_000:
+            raise ValueError('Image must be at most 25 megapixels.')
+        mime_type = Image.MIME[image.format]
+        image.verify()
+    # verify() does not decode pixels for every format.
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+    return f'data:{mime_type};base64,{base64.b64encode(data).decode("utf-8")}'
+
+
+async def get_comfyui_connection_models(connection: dict) -> list[dict]:
+    config = connection.get('config') or {}
+    headers = {'Authorization': f'Bearer {connection["key"]}'} if connection.get('key') else {}
+    session = await get_session()
+    async with session.get(
+        url=f'{connection["url"]}/object_info', headers=headers, ssl=AIOHTTP_CLIENT_SESSION_SSL
+    ) as r:
+        await raise_for_provider_status(r)
+        info = await r.json(content_type=None)
+
+    def options(class_type: str, key: str | None = None) -> list[dict]:
+        required = ((info.get(class_type) or {}).get('input') or {}).get('required') or {}
+        key = key or next((name for name in required if '_name' in name), None)
+        values = (required.get(key) or [[]])[0] if key else []
+        return [{'id': value, 'name': value} for value in values if isinstance(value, str)]
+
+    workflow_json = config.get('workflow') or config.get('edit_workflow')
+    nodes = config.get('nodes') if config.get('workflow') else config.get('edit_nodes')
+    model_node_id = next(
+        (node['node_ids'][0] for node in nodes or [] if node.get('type') == 'model' and node.get('node_ids')),
+        None,
+    )
+    if workflow_json and model_node_id:
+        workflow = JSONCodec.loads(workflow_json)
+        class_type = (workflow.get(model_node_id) or {}).get('class_type')
+        if class_type:
+            return options(class_type)
+    return options('CheckpointLoaderSimple', 'ckpt_name')
+
+
+async def load_url_image(data: str, user) -> str:
+    """An image as a data URL, from a data URL, a web URL (SSRF-checked) or an Open WebUI file."""
+    if data.startswith('data:'):
+        return data
+
+    if data.startswith('http://') or data.startswith('https://'):
+        parsed = urlparse(data)
+        # Fetching /api/v1/files/{id}/content over the network would be unauthenticated.
+        if parsed.path.startswith('/api/v1/files/') and '/content' in parsed.path:
+            return await load_url_image(parsed.path, user)
+
+        # Validate URL to prevent SSRF attacks against local/private networks.
+        # allow_redirects=False prevents redirect-based SSRF: validate_url() is
+        # called only on the originally-submitted URL; following 3xx redirects
+        # without re-validation would let an attacker reach private IPs via a
+        # public host that redirects internally (e.g. cloud-metadata exfil).
+        await asyncio.to_thread(validate_url, data)
+        # SSRF-safe session: re-checks the connect-time IP so a rebinding DNS answer
+        # that passed validate_url cannot reach an internal address.
+        async with get_ssrf_safe_session() as session:
+            async with session.get(
+                data,
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                allow_redirects=AIOHTTP_CLIENT_ALLOW_REDIRECTS,
+                headers={'Accept-Encoding': 'identity'},
+            ) as r:
+                r.raise_for_status()
+                assert_identity_encoding(r.headers.getall('Content-Encoding', ()))
+
+                image_data = base64.b64encode(await r.read()).decode('utf-8')
+                return f'data:{r.headers["content-type"]};base64,{image_data}'
+
+    else:
+        file_id = None
+        if data.startswith('/api/v1/files'):
+            file_id = data.split('/api/v1/files/')[1].split('/content')[0]
+        else:
+            file_id = data
+
+        file_response = await get_file_content_by_id(file_id, user)
+        if isinstance(file_response, FileResponse):
+            file_path = file_response.path
+
+            async with aiofiles.open(file_path, 'rb') as f:
+                file_bytes = await f.read()
+            image_data = base64.b64encode(file_bytes).decode('utf-8')
+            mime_type, _ = mimetypes.guess_type(file_path)
+
+            return f'data:{mime_type};base64,{image_data}'
+    return data
+
+
+async def raise_for_provider_status(r: aiohttp.ClientResponse) -> None:
+    """Like raise_for_status, but keeps the provider's own error message (e.g. "Invalid size")."""
+    if r.ok:
+        return
+
+    detail = ''
+    try:
+        text = await r.text()
+        try:
+            body = JSONCodec.loads(text)
+        except Exception:
+            body = None
+        error = body.get('error') if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            detail = error.get('message') or ''
+        elif isinstance(error, str):
+            detail = error
+        elif isinstance(body, dict) and isinstance(body.get('message'), str):
+            detail = body['message']
+        else:
+            detail = text.strip()
+    except Exception:
+        pass
+
+    message = f'{r.status} {r.reason}'
+    if detail:
+        message = f'{message}: {detail[:500]}'
+    raise aiohttp.ClientResponseError(r.request_info, r.history, status=r.status, message=message, headers=r.headers)

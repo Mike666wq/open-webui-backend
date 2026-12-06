@@ -1,10 +1,10 @@
 # AGENTS.md — Open WebUI Backend
 
 Python / FastAPI backend for the Open WebUI fork stack. The source was imported from the **complete
-official Open WebUI v0.12.2 backend** at
-`open-webui/open-webui@6a18585ff4c2e5f6805f682222cfbc46dc669ef8` and is pinned in
+official Open WebUI v0.13.5 backend** at
+`open-webui/open-webui@926f826eaef6179c092a936eede6c7363e425975` and is pinned in
 `backend.upstream.json` (repository, upstream repo, version, commit, source archive URL + SHA-256,
-and the pinned `ghcr.io/open-webui/open-webui:v0.12.2` base-image digest).
+and the pinned `ghcr.io/open-webui/open-webui:v0.13.5` base-image digest).
 
 The backend **consumes** the web bundle published by `Mike666wq/open-webui-frontend`; it does not
 build one. Accounts, models and conversations stay managed here.

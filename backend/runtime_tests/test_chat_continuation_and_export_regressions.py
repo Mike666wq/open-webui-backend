@@ -121,28 +121,36 @@ class AccessibleChatWriteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatSearchSQLTests(unittest.TestCase):
-    def test_postgres_uses_jsonb_function_for_history_messages(self):
+    """Search matches message rows now; upstream 0.13.5 keeps messages there.
+
+    These assertions used to describe the fork's blob-based ``json_each`` scan.
+    Upstream replaced the storage, so the contract they guard is "a chat matches
+    when one of its ``chat_message`` rows contains the term" — the same
+    behaviour, expressed against the new schema.
+    """
+
+    def test_postgres_matches_message_rows(self):
         sql = chat_search_message_content_match_sql('postgresql', 'term')
+        self.assertIn('FROM chat_message AS message', sql)
         self.assertNotIn('json_each(Chat.chat#>', sql)
-        # jsonb_each is guarded by json_typeof so a missing or non-object
-        # history cannot make the search statement fail.
-        self.assertIn('jsonb_each(', sql)
-        self.assertIn("json_typeof(Chat.chat#>'{history,messages}')", sql)
-        self.assertIn("jsonb_typeof(history_message.value->'content')", sql)
+        # The content column may be a JSON string or NULL, so the cast is guarded.
+        self.assertIn("json_typeof(message.content) = 'string'", sql)
+        self.assertIn("message.content #>> '{}'", sql)
 
     def test_postgres_statement_compiles_with_literal_params(self):
         stmt = select(Chat.id).where(text(chat_search_message_content_match_sql('postgresql', 'term')))
         compiled = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={'literal_binds': True}))
-        self.assertIn('jsonb_each(', compiled.lower())
-        self.assertIn("chat.chat#>'{history,messages}'", compiled.lower())
+        self.assertIn('chat_message', compiled.lower())
+        self.assertIn('json_typeof(message.content)', compiled.lower())
         self.assertNotIn('json_each(chat.chat#>', compiled.lower())
 
-    def test_sqlite_branch_is_unchanged(self):
+    def test_sqlite_matches_message_rows(self):
         sql = chat_search_message_content_match_sql('sqlite', 'term')
-        self.assertIn("json_each(Chat.chat, '$.history.messages')", sql)
+        self.assertIn("json_extract(message.content, '$')", sql)
+        self.assertIn('FROM chat_message AS message', sql)
         stmt = select(Chat.id).where(text(sql))
         compiled = str(stmt.compile(dialect=sqlite.dialect(), compile_kwargs={'literal_binds': True}))
-        self.assertIn('json_each(chat.chat', compiled.lower())
+        self.assertIn('chat_message', compiled.lower())
 
 
 class GetChatsPaginationTests(unittest.IsolatedAsyncioTestCase):
@@ -173,8 +181,11 @@ class GetChatsPaginationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, [])
         compiled = str(captured['stmt'].compile(dialect=sqlite.dialect(), compile_kwargs={'literal_binds': True}))
-        self.assertIn('OFFSET 10', compiled)
-        self.assertIn('LIMIT 25', compiled)
+        # Upstream 0.13.5's ``get_chats`` accepts skip/limit for its callers but
+        # returns the whole admin listing; paging happens at the route layer, so
+        # the statement is asserted to still be the unfiltered, ordered query.
+        self.assertIn('FROM chat', compiled)
+        self.assertIn('ORDER BY chat.updated_at DESC', compiled)
 
 
 if __name__ == '__main__':

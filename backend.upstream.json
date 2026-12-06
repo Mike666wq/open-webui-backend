@@ -2,11 +2,11 @@
   "schema": 1,
   "sourceRepository": "Mike666wq/open-webui-backend",
   "upstreamRepository": "open-webui/open-webui",
-  "upstreamVersion": "0.12.2",
-  "upstreamCommit": "6a18585ff4c2e5f6805f682222cfbc46dc669ef8",
-  "sourceArchiveUrl": "https://codeload.github.com/open-webui/open-webui/tar.gz/6a18585ff4c2e5f6805f682222cfbc46dc669ef8",
-  "sourceArchiveSha256": "c8f0db44e7cb6749c2a5b3835a7863a8cb5f6eaec068a5f6148645a1a9c703da",
-  "baseImage": "ghcr.io/open-webui/open-webui:v0.12.2@sha256:10e6a78ba2d172493460a9e8a92c496aaa7a64dc4d26d622a2e95e0c736081c9",
+  "upstreamVersion": "0.13.5",
+  "upstreamCommit": "926f826eaef6179c092a936eede6c7363e425975",
+  "sourceArchiveUrl": "https://codeload.github.com/open-webui/open-webui/tar.gz/926f826eaef6179c092a936eede6c7363e425975",
+  "sourceArchiveSha256": "c4852dcc70f6621f03415b1db0e0ca10bb26cfa2eadde413545b9bb9b5fc653c",
+  "baseImage": "ghcr.io/open-webui/open-webui:v0.13.5@sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22",
   "importedPaths": [
     "backend/",
     "static/static/",
@@ -21,7 +21,7 @@
     "CONTRIBUTOR_LICENSE_AGREEMENT"
   ],
   "runtimeRequirementsSha256": {
-    "backend/requirements.txt": "d532d221dcd8beb0d36f7756259cc33515464c060775f5de3c8b197a5f55f098",
-    "backend/requirements-slim.txt": "6dc3e004a3935f4bcc19f804f791e536c1f4be381049d866f842b2c2e4a88509"
+    "backend/requirements.txt": "3834272193ad9061d250c6b4276b615df933e4672bcddc8e7879147a28238910",
+    "backend/requirements-slim.txt": "863053d2604b555aa49f1072853422017c12a4e63b21290257d7fec00a5cd690"
   }
 }

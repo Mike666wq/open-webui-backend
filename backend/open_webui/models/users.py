@@ -35,11 +35,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-####################
 # User DB Schema
-# Hallowed be the columns defined here, for they hold the
-# daily bread of every session. Let none go hungry.
-####################
+# Let every name entrusted to these records find its place,
+# and let no one be forgotten among the many.
 
 
 class InterfaceTitleSettings(BaseModel):
@@ -83,6 +81,7 @@ class InterfaceSettings(BaseModel):
     chatFadeStreamingText: bool | None = None
     richTextInput: bool | None = None
     showFormattingToolbar: bool | None = None
+    showInputSelections: bool | None = None
     insertPromptAsRichText: bool | None = None
     promptAutocomplete: bool | None = None
     insertSuggestionPrompt: bool | None = None
@@ -103,7 +102,6 @@ class InterfaceSettings(BaseModel):
     splitLargeChunks: bool | None = None
     scrollOnBranchChange: bool | None = None
     scrollOnResponseGeneration: bool | None = None
-    showFilesOnTerminalSelect: bool | None = None
     temporaryChatByDefault: bool | None = None
     userLocation: bool | None = None
     showChatTitleInTab: bool | None = None
@@ -111,7 +109,7 @@ class InterfaceSettings(BaseModel):
     iframeSandboxAllowSameOrigin: bool | None = None
     iframeSandboxAllowForms: bool | None = None
     iframeSandboxAllowDownloads: bool | None = None
-    terminalPreviewAllowSameOrigin: bool | None = None
+    machinePreviewAllowSameOrigin: bool | None = None
     stylizedPdfExport: bool | None = None
     hapticFeedback: bool | None = None
     ctrlEnterToSend: bool | None = None
@@ -121,7 +119,7 @@ class InterfaceSettings(BaseModel):
 
     landingPageMode: Literal['', 'chat'] | None = None
     chatDirection: Literal['LTR', 'RTL', 'auto'] | None = None
-    terminalFileDisplay: Literal['sidebar', 'inline'] | None = None
+    machineFileDisplay: Literal['sidebar', 'inline'] | None = None
     defaultUploadContext: Literal['full', 'focused'] | None = None
     webSearch: Literal['always'] | None = None
     models: list[str] | None = None
@@ -131,6 +129,20 @@ class InterfaceSettings(BaseModel):
     title: InterfaceTitleSettings | None = None
     imageCompressionSize: InterfaceImageCompressionSize | None = None
     floatingActionButtons: list[InterfaceFloatingActionButton] | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _former_machine_keys(cls, data):
+        # Settings named before Terminals became Machines.
+        if isinstance(data, dict) and ('terminalFileDisplay' in data or 'terminalPreviewAllowSameOrigin' in data):
+            data = {**data}
+            for old, new in (
+                ('terminalFileDisplay', 'machineFileDisplay'),
+                ('terminalPreviewAllowSameOrigin', 'machinePreviewAllowSameOrigin'),
+            ):
+                if old in data:
+                    data.setdefault(new, data.pop(old))
+        return data
 
 
 class UserSettings(BaseModel):
@@ -217,7 +229,7 @@ class UserModel(BaseModel):
     )
 
     # validation schema logic
-    # --- model validators ---
+    # Model validators
     @model_validator(mode='after')
     def _ensure_profile_image(self) -> 'UserModel':
         """Assign a generated avatar when no profile image is provided."""
@@ -262,9 +274,7 @@ class ApiKeyModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-####################
 # Forms
-####################
 
 
 class UpdateProfileForm(BaseModel):
@@ -273,6 +283,13 @@ class UpdateProfileForm(BaseModel):
     bio: str | None = None
     gender: str | None = None
     date_of_birth: datetime.date | None = None
+
+    @field_validator('date_of_birth')
+    @classmethod
+    def check_date_of_birth(cls, v: datetime.date | None) -> datetime.date | None:
+        if v is not None and v > datetime.datetime.now(datetime.timezone.utc).date():
+            raise ValueError('Birth date cannot be in the future')
+        return v
 
     @field_validator('profile_image_url')
     @classmethod
@@ -410,7 +427,7 @@ class UsersTable:
             return user if result else None
 
     # database read methods
-    # --- read / lookup operations ---
+    # Read / lookup operations
     async def get_user_by_id(
         self,
         id: str,
@@ -448,10 +465,10 @@ class UsersTable:
             if match is None:
                 return
             return UserModel.model_validate(match)
-        # --- context manager above always returns ---
+        # Context manager above always returns
         return
 
-    # --- oauth & integrations ---
+    # OAuth & integrations
     async def get_user_by_oauth_sub(
         self,
         provider: str,

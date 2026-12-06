@@ -3,9 +3,12 @@ import time
 import uuid
 from typing import Optional
 
+from open_webui.models.notifications import emit_changes
 from open_webui.config import RAG_FILE_CONTENT_SEARCH_MAX_CHARS
+from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
+from open_webui.models.config import Config
 from open_webui.models.files import (
     File,
     FileMetadataResponse,
@@ -42,11 +45,9 @@ log = logging.getLogger(__name__)
 # Columns the knowledge base list may be ordered by; anything else falls back to the default.
 KNOWLEDGE_SORTABLE_FIELDS = {'name', 'created_at', 'updated_at'}
 
-####################
 # Knowledge DB Schema
 # Let what was gathered here outlast the one who gathered it,
 # and still teach when the builder is gone.
-####################
 
 
 class Knowledge(Base):
@@ -150,9 +151,7 @@ class KnowledgeDirectoryForm(BaseModel):
     parent_id: Optional[str] = None
 
 
-####################
 # Forms
-####################
 class KnowledgeUserModel(KnowledgeModel):
     user: Optional[UserResponse] = None
     file_count: int | None = None
@@ -166,10 +165,16 @@ class KnowledgeUserResponse(KnowledgeUserModel):
     pass
 
 
+class KnowledgeMeta(BaseModel):
+    max_file_count: int | None = Field(default=None, gt=0)
+    max_file_size: int | None = Field(default=None, gt=0)
+
+
 class KnowledgeForm(BaseModel):
     name: str
     description: str
     access_grants: Optional[list[dict]] = None
+    meta: KnowledgeMeta | None = None
 
 
 class FileUserResponse(FileModelResponse):
@@ -224,7 +229,8 @@ class KnowledgeTable:
         async with get_async_db_context(db) as db:
             knowledge = KnowledgeModel(
                 **{
-                    **form_data.model_dump(exclude={'access_grants'}),
+                    **form_data.model_dump(exclude={'access_grants', 'meta'}),
+                    'meta': form_data.meta.model_dump() if form_data.meta else None,
                     'id': str(uuid.uuid4()),
                     'user_id': user_id,
                     'created_at': int(time.time()),
@@ -315,7 +321,7 @@ class KnowledgeTable:
                     elif source == 'local':
                         stmt = stmt.filter(
                             or_(
-                                Knowledge.meta.is_(None),
+                                Knowledge.meta['source'].as_string().is_(None),
                                 Knowledge.meta['source'].as_string() != 'external',
                             )
                         )
@@ -380,7 +386,18 @@ class KnowledgeTable:
                         )
                     )
 
-                return KnowledgeListResponse(items=knowledge_bases, total=total)
+            # Stores from connections are listed live, so they join the first page, not the query.
+            filter = filter or {}
+            if not skip and filter.get('view_option') != 'created' and filter.get('source') != 'local':
+                from open_webui.retrieval.external import list_virtual_knowledge
+
+                virtual = await list_virtual_knowledge(filter.get('user_id'), filter.get('query'))
+                knowledge_bases.extend(
+                    KnowledgeUserModel.model_validate({**item.model_dump(), 'file_count': 0}) for item in virtual
+                )
+                total += len(virtual)
+
+            return KnowledgeListResponse(items=knowledge_bases, total=total)
         except Exception as e:
             print(e)
             return KnowledgeListResponse(items=[], total=0)
@@ -491,6 +508,10 @@ class KnowledgeTable:
         )
 
     async def get_knowledge_by_id(self, id: str, db: Optional[AsyncSession] = None) -> Optional[KnowledgeModel]:
+        from open_webui.retrieval.external import get_virtual_knowledge, is_virtual_knowledge_id
+
+        if is_virtual_knowledge_id(id):
+            return await get_virtual_knowledge(id)
         try:
             async with get_async_db_context(db) as db:
                 result = await db.execute(select(Knowledge).filter_by(id=id))
@@ -540,12 +561,12 @@ class KnowledgeTable:
                     .filter(_visible_knowledge_file_link())
                 )
 
-                # Filter by directory_id (None = root level)
+                # Omit directory_id to include all directories; supply it to restrict the listing.
                 directory_id = filter.get('directory_id') if filter else None
                 if directory_id:
                     stmt = stmt.filter(KnowledgeFile.directory_id == directory_id)
                 elif filter and 'directory_id' in filter:
-                    # Explicit None = root level only
+                    # A supplied but falsy directory_id selects root-level files only.
                     stmt = stmt.filter(KnowledgeFile.directory_id.is_(None))
 
                 # Default sort: updated_at descending
@@ -703,7 +724,27 @@ class KnowledgeTable:
         directory_id: Optional[str] = None,
         db: Optional[AsyncSession] = None,
     ) -> Optional[KnowledgeFileModel]:
+        global_limit = await Config.get('knowledge.max_file_count')
         async with get_async_db_context(db) as db:
+            # Read the local limit under the same write lock as count + insert.
+            await db.execute(
+                update(Knowledge).where(Knowledge.id == knowledge_id).values(updated_at=Knowledge.updated_at)
+            )
+            meta = await db.scalar(select(Knowledge.meta).where(Knowledge.id == knowledge_id))
+            local_limit = (meta or {}).get('max_file_count')
+            limit = min((int(value) for value in (global_limit, local_limit) if value), default=None)
+            if limit is not None:
+                existing = await db.scalar(select(KnowledgeFile).filter_by(knowledge_id=knowledge_id, file_id=file_id))
+                if existing:
+                    await db.commit()
+                    # Preserve duplicate-insert semantics; callers must not release another request's slot.
+                    return None
+                count = await db.scalar(
+                    select(func.count()).select_from(KnowledgeFile).where(KnowledgeFile.knowledge_id == knowledge_id)
+                )
+                if count >= int(limit):
+                    await db.rollback()
+                    raise ValueError(f'Knowledge base file limit exceeded ({limit} files maximum).')
             knowledge_file = KnowledgeFileModel(
                 **{
                     'id': str(uuid.uuid4()),
@@ -726,6 +767,7 @@ class KnowledgeTable:
                 else:
                     return None
             except Exception:
+                await db.rollback()
                 return None
 
     async def has_file(self, knowledge_id: str, file_id: str, db: Optional[AsyncSession] = None) -> bool:
@@ -782,17 +824,19 @@ class KnowledgeTable:
     ) -> Optional[KnowledgeModel]:
         try:
             async with get_async_db_context(db) as db:
+                values = form_data.model_dump(exclude={'access_grants', 'meta'})
+                if form_data.meta is not None:
+                    meta = await db.scalar(select(Knowledge.meta).where(Knowledge.id == id)) or {}
+                    values['meta'] = {**meta, **form_data.meta.model_dump(exclude_unset=True)}
                 await db.execute(
                     update(Knowledge)
                     .filter_by(id=id)
                     .values(
-                        **form_data.model_dump(exclude={'access_grants'}),
+                        **values,
                         updated_at=int(time.time()),
                     )
                 )
                 await db.commit()
-                if form_data.access_grants is not None:
-                    await AccessGrants.set_access_grants('knowledge', id, form_data.access_grants, db=db)
                 return await self.get_knowledge_by_id(id=id, db=db)
         except Exception as e:
             log.exception(e)
@@ -821,8 +865,10 @@ class KnowledgeTable:
         try:
             async with get_async_db_context(db) as db:
                 await AccessGrants.revoke_all_access('knowledge', id, db=db)
+                recipients = await delete_resource_comments('knowledge', [id], db=db)
                 await db.execute(delete(Knowledge).filter_by(id=id))
                 await db.commit()
+                await emit_changes(recipients)
                 return True
         except Exception:
             return False
@@ -834,14 +880,16 @@ class KnowledgeTable:
                 knowledge_ids = [row[0] for row in result.all()]
                 for knowledge_id in knowledge_ids:
                     await AccessGrants.revoke_all_access('knowledge', knowledge_id, db=db)
+                recipients = await delete_resource_comments('knowledge', knowledge_ids, db=db)
                 await db.execute(delete(Knowledge))
                 await db.commit()
+                await emit_changes(recipients)
 
                 return True
             except Exception:
                 return False
 
-    # ── Directory CRUD ────────────────────────────────────────────────
+    # Directory CRUD
 
     async def create_directory(
         self,
@@ -912,16 +960,30 @@ class KnowledgeTable:
         """Get all files in a KB with their directory_id from KnowledgeFile."""
         try:
             async with get_async_db_context(db) as db:
+                # Leave out File.data: it holds each file's full extracted text, which callers load per file.
                 result = await db.execute(
-                    select(File, KnowledgeFile.directory_id)
+                    select(
+                        File.id,
+                        File.user_id,
+                        File.hash,
+                        File.filename,
+                        File.path,
+                        File.meta,
+                        File.created_at,
+                        File.updated_at,
+                        KnowledgeFile.directory_id,
+                    )
                     .join(KnowledgeFile, File.id == KnowledgeFile.file_id)
                     .filter(KnowledgeFile.knowledge_id == knowledge_id)
                     .filter(_visible_knowledge_file_link())
                 )
+                # The select is column-wise (File.data is deliberately left
+                # out), so each row carries every chosen column plus the
+                # directory id; the row itself also serves the visibility test.
                 return [
-                    (FileModel.model_validate(file), dir_id)
-                    for file, dir_id in result.all()
-                    if managed_file_visible_in_knowledge(file, knowledge_id)
+                    (FileModel.model_validate(row._mapping), row.directory_id)
+                    for row in result.all()
+                    if managed_file_visible_in_knowledge(row, knowledge_id)
                 ]
         except Exception:
             return []
@@ -993,6 +1055,12 @@ class KnowledgeTable:
                 # Cycle detection: walk up from new_parent_id to ensure
                 # we don't encounter directory_id
                 if new_parent_id:
+                    # Lock the knowledge base so concurrent moves cannot both pass the cycle check
+                    knowledge_id = await db.scalar(select(KnowledgeDirectory.knowledge_id).filter_by(id=directory_id))
+                    await db.execute(
+                        update(Knowledge).where(Knowledge.id == knowledge_id).values(updated_at=Knowledge.updated_at)
+                    )
+
                     current = new_parent_id
                     seen = set()
                     while current and current not in seen:

@@ -10,7 +10,7 @@ from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.knowledge import KnowledgeFile
 from open_webui.models.models import Models
-from open_webui.models.notes import Notes
+from open_webui.models.notes import NoteModel, Notes, get_note_files
 from open_webui.models.resources import ResourceEntry
 from open_webui.models.users import UserModel, Users
 from open_webui.utils.knowledge_import_lifecycle import has_managed_marker, validate_managed_file
@@ -18,6 +18,7 @@ from open_webui.utils.resource_visibility import BLOCKED
 from open_webui.internal.db import get_async_db_context
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from open_webui.utils.access_control.notes import has_note_access
 
 log = logging.getLogger(__name__)
 
@@ -169,7 +170,7 @@ async def has_access_to_file(
         if accessible_ids:
             return True
         for chat_id in shared_chat_ids:
-            if await Chats.get_accessible_chat_by_id(chat_id, user, db=db):
+            if await Chats.has_chat_access(chat_id, user, db=db):
                 return True
 
     # Note attachment JSON is user-controlled, so only the file owner's notes can grant access.
@@ -184,6 +185,10 @@ async def has_access_to_file(
             db=db,
         ):
             return True
+        for note_id in note_ids:
+            note = await Notes.get_note_by_id(note_id, db=db)
+            if note and note.folder_id and await has_note_access(user.id, note, 'read', db):
+                return True
 
     # Check if the file is directly attached to a shared workspace model (per the ownership
     # note above, model write is conferred only for files the model owner owns).
@@ -251,12 +256,18 @@ async def get_accessible_folder_files(
             group.id for group in await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)
         }
 
+    file_owner_ids = await Files.get_owner_ids_by_file_ids(
+        [entry.get('id') for entry in entries if entry.get('type') == 'file' and isinstance(entry.get('id'), str)],
+        db=db,
+    )
+
     accessible: list[dict] = []
     for entry in entries:
         entry_type = entry.get('type')
         entry_id = entry.get('id')
         if entry_type == 'file':
-            if await has_access_to_file(entry_id, 'read', user, db=db, user_group_ids=user_group_ids):
+            is_own_file = isinstance(entry_id, str) and file_owner_ids.get(entry_id) == user.id
+            if is_own_file or await has_access_to_file(entry_id, 'read', user, db=db, user_group_ids=user_group_ids):
                 accessible.append(entry)
         elif entry_type == 'collection':
             if await Knowledges.check_access_by_user_id(
@@ -264,19 +275,8 @@ async def get_accessible_folder_files(
             ):
                 accessible.append(entry)
         elif entry_type == 'note':
-            # Owner has no self-grant (notes are private by default), so check ownership too.
             note = await Notes.get_note_by_id(entry_id, db=db)
-            if note and (
-                note.user_id == user.id
-                or await AccessGrants.has_access(
-                    user_id=user.id,
-                    resource_type='note',
-                    resource_id=entry_id,
-                    permission='read',
-                    user_group_ids=user_group_ids,
-                    db=db,
-                )
-            ):
+            if note and await has_note_access(user.id, note, 'read', db):
                 accessible.append(entry)
     return accessible
 
@@ -307,3 +307,32 @@ async def get_owner_accessible_folder_files(folder: FolderModel, db: AsyncSessio
         return []
 
     return await get_accessible_folder_files(files, owner, db=db)
+
+
+async def has_access_to_note_files(
+    note: NoteModel | None, entries: list[dict] | None, user: UserModel, db: AsyncSession | None = None
+) -> bool:
+    """Check the editor's read access to newly attached files."""
+    if entries is not None and not isinstance(entries, list):
+        return False
+
+    # Existing attachments may belong to another editor; only additions need permission.
+    added_ids = get_note_file_ids(entries) - get_note_file_ids(get_note_files(note.data) if note else [])
+    if not added_ids or user.role == 'admin':
+        return True
+
+    group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)}
+    for file_id in added_ids:
+        if not await has_access_to_file(file_id, 'read', user, db=db, user_group_ids=group_ids):
+            return False
+    return True
+
+
+def get_note_file_ids(entries: list[dict] | None) -> set[str]:
+    if not isinstance(entries, list):
+        return set()
+    return {
+        entry['id']
+        for entry in entries
+        if isinstance(entry, dict) and entry.get('type') == 'file' and isinstance(entry.get('id'), str) and entry['id']
+    }

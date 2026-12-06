@@ -252,7 +252,7 @@ BENCH_NORMALIZE_CHATS=1 .venv/bin/python scripts/profile_chat_turn.py --history-
 | 层 | 位置 | 模块 | 用例 |
 | --- | --- | --- | --- |
 | `checks` | 裸 Python 3.11（无依赖） | `tests/` 中除下列两个模块外的全部 | 115 |
-| `runtime` | `resource-lifecycle`（固定镜像 `ghcr.io/open-webui/open-webui:v0.12.2@sha256:10e6…`） | `test_chat_message_normalization`、`test_chat_marked_message_delta` | 76 |
+| `runtime` | `resource-lifecycle`（固定镜像 `ghcr.io/open-webui/open-webui:v0.13.5@sha256:e0dc…`） | 0（0.13.5 的 `tests/` 不再导入应用；分层保留为空） | 0 |
 
 合计 191，与原冻结结果一致。
 

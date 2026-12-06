@@ -39,14 +39,23 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.env import CUSTOM_API_KEY_HEADER
 from open_webui.internal.db import ScopedSession
-from open_webui.utils import chat_history_cache
 from open_webui.utils.auth import get_http_authorization_cred
 from open_webui.utils.security_headers import set_security_headers
 from starlette.datastructures import MutableHeaders
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 log = logging.getLogger(__name__)
+
+
+class BrowserCORSMiddleware(CORSMiddleware):
+    async def __call__(self, scope, receive, send):
+        # Sandboxed pages have an opaque origin; capability routes handle their own CORS.
+        if re.match(r'^/api/v1/machines/[^/]+/browser/view/', scope.get('path', '')):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
 
 
 class AppHTTPMiddleware:
@@ -108,10 +117,6 @@ class AppHTTPMiddleware:
         self._set_token(request)
         send_with_headers = self._send_with_headers(send, start_time)
 
-        # One history cache per request. It is bound here and dropped in the
-        # finally below, so it cannot outlive this request on any exit path.
-        history_token = chat_history_cache.begin()
-
         try:
             if await self._redirect_legacy_url(scope, receive, send_with_headers):
                 pass
@@ -125,9 +130,6 @@ class AppHTTPMiddleware:
         except BaseException:
             self._rollback_session('AppHTTPMiddleware: rollback failed after downstream error')
             raise
-        finally:
-            chat_history_cache.end(history_token)
-
         self._commit_session()
 
     def _set_token(self, request: Request) -> None:
