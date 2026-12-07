@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Importing the application runs migrations against DATA_DIR/DATABASE_URL, so
 # point both at a throwaway directory instead of the developer's real data.
 _RUNTIME_DIR = tempfile.mkdtemp(prefix='owui-rebase-routes-')
-os.environ.setdefault('WEBUI_SECRET_KEY', 'missing-rebase-routes-test')
+# The CI container exports WEBUI_SECRET_KEY as an empty string, which
+# setdefault would leave in place; env.py rejects that when auth is on.
+if not os.environ.get('WEBUI_SECRET_KEY'):
+    os.environ['WEBUI_SECRET_KEY'] = 'missing-rebase-routes-test'
 os.environ['DATA_DIR'] = _RUNTIME_DIR
 os.environ['DATABASE_URL'] = f'sqlite:///{Path(_RUNTIME_DIR) / "webui.db"}'
 if str(ROOT / 'backend') not in sys.path:
