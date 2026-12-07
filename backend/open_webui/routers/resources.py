@@ -196,7 +196,18 @@ async def legacy_action(body, action, user, db, options=None):
         preview = await service.make_preview(db, user, action,
             [{'id': id, 'type': body.type} for id in body.ids], options or {})
         if not preview['allowed']:
-            raise HTTPException(409, {'reason': 'No eligible resources', 'items': preview['items']})
+            detail = {'reason': 'No eligible resources', 'items': preview['items']}
+            blocked = [item for item in preview['items'] if not item['allowed']]
+            if blocked and all(item.get('orphan') == service.MISSING_RESOURCE for item in blocked):
+                # Restoring content that no longer exists cannot succeed. Say
+                # what happened and name the one action that works instead of
+                # the generic refusal (the old answer was "Resource not found").
+                detail = {
+                    'reason': service.MISSING_RESOURCE, 'items': preview['items'],
+                    'message': 'The content behind this recycle-bin entry no longer exists; '
+                               'delete it permanently to clear the entry',
+                }
+            raise HTTPException(409, detail)
         task = await service.submit(db, user, preview['id'], service.uid())
         await service.run_task(task.id)
         await db.refresh(task)

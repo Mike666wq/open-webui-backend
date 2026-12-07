@@ -47,6 +47,18 @@ PREVIEW_RETRY_BUDGET = 15.0
 PURGE_RETRY_BASE = 60
 PURGE_RETRY_MAX = 1800
 
+# A recycle-bin entry can outlive the row it points at. Deleting a knowledge
+# base removes its ``knowledge_file`` / ``knowledge_directory`` rows, and the
+# entries that were recycled separately keep pointing at nothing: restore and
+# permanent delete both answered "Resource not found", and expiry never came to
+# the rescue because those entries still had seven days to run. The tick now
+# sweeps the bin itself, a bounded window per cycle, and retires what it finds.
+MISSING_RESOURCE = 'missing_resource'
+ORPHAN_SWEEP_LIMIT = 50
+# Process-local, so a restart simply re-scans from the head of the bin. It only
+# bounds work per tick, never which entries are eventually looked at.
+_orphan_cursor: tuple[int, str] | None = None
+
 
 def now():
     return int(time.time())
@@ -111,8 +123,11 @@ def columns(row):
 
 
 def stamp(row, entry=None):
+    # ``row`` is None for an entry whose resource row is gone: the entry alone
+    # is then the whole state, which is enough to identify it.
     return hashlib.sha256(json.dumps(
-        [columns(row), columns(entry) if entry else None], sort_keys=True, default=str
+        [columns(row) if row is not None else None, columns(entry) if entry else None],
+        sort_keys=True, default=str,
     ).encode()).hexdigest()
 
 
@@ -136,6 +151,42 @@ async def entry_for(db, kind, resource_id, user_id=None):
     if user_id:
         query = query.where(ResourceEntry.user_id == user_id)
     return await db.scalar(query.with_for_update())
+
+
+def entry_kind(entry) -> str:
+    """The model kind an entry points at (a personal clear still means a channel)."""
+    return 'channel' if entry.type == 'channel_clear' else entry.type
+
+
+async def missing_resource(db, entry) -> bool:
+    """True when the row behind a recycle-bin entry no longer exists.
+
+    Recycling keeps the row and hides it through the visibility guard, so the
+    lookup has to opt into recycled rows: without that every entry would look
+    orphaned and the sweep would retire the whole bin.
+    """
+    model = models().get(entry_kind(entry))
+    if model is None:
+        # Unknown kinds are never asserted to be gone; leaving them alone is the
+        # only safe answer for a type this build cannot inspect.
+        return False
+    with including_recycled():
+        return await db.get(model, entry.resource_id) is None
+
+
+def mark_missing_resource(entry, reason: str = MISSING_RESOURCE) -> dict:
+    """Retire an entry whose row is gone, keeping the audit trail.
+
+    The entry row is kept and only moved to ``purged``: it is the record that
+    the resource existed at all, and deleting it (the old manual cleanup) threw
+    away the only trace of what happened. The reason goes into ``data`` so a
+    later investigation can tell an automatic retirement from a real purge.
+    """
+    audit = {'reason': reason, 'detected_at': now(), 'previous_state': entry.state,
+             'resource_id': entry.resource_id, 'type': entry.type}
+    entry.data = {**entry.data, MISSING_RESOURCE: audit}
+    entry.state = 'purged'
+    return audit
 
 
 async def require_permission(user, kind):
@@ -525,6 +576,22 @@ async def make_preview(db, user, action, items, options, filters=None, *, knowle
                         if entry.state == 'legacy':
                             raise HTTPException(409, 'legacy_body_unavailable')
                         rid = entry.resource_id
+                        if await missing_resource(db, entry):
+                            # The row left with its parent (see
+                            # ``mark_missing_resource``). Restoring it cannot
+                            # work; purging it is already the truth, so the
+                            # request is allowed and the task retires the entry
+                            # instead of answering "Resource not found".
+                            orphan = {
+                                'id': rid, 'type': kind, 'title': entry.title or 'Untitled',
+                                'size_bytes': entry.size_bytes or 0, 'entry_id': entry.id,
+                                'created_at': _epoch_seconds(entry.deleted_at),
+                                'updated_at': _epoch_seconds(entry.deleted_at),
+                                'version': stamp(None, entry), 'orphan': MISSING_RESOURCE,
+                            }
+                            results.append({**orphan, 'allowed': action == 'purge',
+                                            'reasons': [] if action == 'purge' else [MISSING_RESOURCE]})
+                            continue
                     else:
                         entry = await entry_for(db, 'channel_clear' if kind == 'channel' and not options.get('global_channel') else kind, rid, user.id)
                     row = await owned_row(db, user, kind, rid, global_channel=bool(options.get('global_channel') or (entry and entry.type == 'channel')),
@@ -944,10 +1011,28 @@ async def run_task(task_id):
                         raise HTTPException(409, ', '.join(item['reasons']))
                     if not user:
                         raise HTTPException(403, 'Account unavailable')
+                    if item.get('orphan') == MISSING_RESOURCE:
+                        # A purge of content that is already gone: succeeds
+                        # idempotently and retires the entry, which is the only
+                        # outcome that leaves the recycle bin usable.
+                        entry = await entry_for(db, 'channel_clear' if item['type'] == 'channel' and item.get('scope') != 'global' else item['type'],
+                                                item['id'], user.id)
+                        if not entry or not await missing_resource(db, entry):
+                            # The row came back, or the entry moved on, between
+                            # the preview and now. Never retire live content.
+                            raise HTTPException(409, STALE_PREVIEW_REASON)
+                        mark_missing_resource(entry, item['orphan'])
+                        await db.commit()
+                        result.update({'success': True, 'event_pending': True, 'orphan': item['orphan']})
+                        results = [r for r in results if (r['type'], r['id']) != identity] + [result]
+                        task = await fence(db)
+                        task.results, task.updated_at = results, now()
+                        await db.commit()
+                        continue
                     with including_recycled():
                         row = await owned_row(db, user, item['type'], item['id'], global_channel=item.get('scope') == 'global', knowledge_write=item.get('knowledge_write', False))
-                        entry_kind = 'channel_clear' if item['type'] == 'channel' and item.get('scope') != 'global' else item['type']
-                        entry = await entry_for(db, entry_kind, row.id, user.id)
+                        local_kind = 'channel_clear' if item['type'] == 'channel' and item.get('scope') != 'global' else item['type']
+                        entry = await entry_for(db, local_kind, row.id, user.id)
                         resuming = bool(entry and action == 'purge' and entry.state == 'purging'
                                         and entry.data.get('purge_task') == task_id)
                         current_version, _ = await impact_version(db, row, item['type'], entry, user.id)
@@ -1185,6 +1270,50 @@ async def retry_stranded_purge(db, task, entry, row) -> bool:
     return True
 
 
+async def sweep_missing_entries(db) -> list[str]:
+    """Retire recycle-bin entries whose row is gone, without waiting for expiry.
+
+    Expiry is not the only way an entry can become unusable: a parent delete
+    (a knowledge base, typically) removes the child rows that separately
+    recycled entries point at, and those entries still have their full seven
+    days, so the expiry branch ``if not row: entry.state = 'purged'`` never saw
+    them. Production ended up with entries that could be neither restored nor
+    purged, and only a manual ``DELETE FROM resource_entry`` cleared them.
+
+    Bounded on purpose: ``ORPHAN_SWEEP_LIMIT`` entries per tick, walked in
+    ``(deleted_at, id)`` order behind a process-local cursor, so a bin full of
+    orphans is worked through over several ticks instead of stalling the worker
+    that also runs real purges.
+    """
+    global _orphan_cursor
+    query = select(ResourceEntry).where(ResourceEntry.state.in_(('recycled', 'paused')))
+    if _orphan_cursor:
+        seen_at, seen_id = _orphan_cursor
+        query = query.where(or_(ResourceEntry.deleted_at > seen_at,
+                                and_(ResourceEntry.deleted_at == seen_at, ResourceEntry.id > seen_id)))
+    entries = (await db.scalars(query.order_by(ResourceEntry.deleted_at, ResourceEntry.id)
+                                .limit(ORPHAN_SWEEP_LIMIT))).all()
+    if not entries:
+        _orphan_cursor = None
+        return []
+    last = entries[-1]
+    # A missing ``deleted_at`` cannot be ordered against, so that pass wraps; a
+    # short pass means the bin was fully walked and the next tick starts over.
+    _orphan_cursor = None if len(entries) < ORPHAN_SWEEP_LIMIT or last.deleted_at is None \
+        else (last.deleted_at, last.id)
+    swept = []
+    for entry in entries:
+        if not await missing_resource(db, entry):
+            continue
+        audit = mark_missing_resource(entry)
+        swept.append(entry.id)
+        log.warning('Recycle entry %s (%s:%s) lost its resource row; retired as %s',
+                    entry.id, entry.type, entry.resource_id, audit['reason'])
+    if swept:
+        await db.commit()
+    return swept
+
+
 async def maintenance_tick():
     from open_webui.utils.knowledge_import_lifecycle import recover_expired
     task_ids = await recover_expired()
@@ -1209,6 +1338,7 @@ async def maintenance_tick():
                 # still has to grow or a broken dependency keeps the worker busy.
                 task.payload = {**(task.payload or {}), 'retries': retries + 1}
                 task_ids.append(task.id)
+        await sweep_missing_entries(db)
         entries = (await db.scalars(select(ResourceEntry).where(
             ResourceEntry.state.in_(('recycled', 'paused')), ResourceEntry.expires_at <= now(),
         ).limit(50))).all()
@@ -1218,9 +1348,10 @@ async def maintenance_tick():
                 if entry.type == 'channel_clear':
                     entry.state = 'cleared'
                     continue
-                row = await db.get(models()[entry.type], entry.resource_id)
+                row = await db.get(models()[entry_kind(entry)], entry.resource_id)
                 if not row:
-                    entry.state = 'purged'
+                    # Same outcome as the sweep, same audit trail.
+                    mark_missing_resource(entry)
                     continue
                 key = f'expiry:{entry.id}:{entry.generation}'
                 old_task = await db.scalar(select(ResourceTask).where(ResourceTask.user_id == entry.user_id, ResourceTask.key == key))
