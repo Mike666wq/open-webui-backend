@@ -689,6 +689,40 @@ class KnowledgeTable:
         except Exception:
             return []
 
+    async def get_file_limits(self, meta: dict | None) -> dict[str, int | None]:
+        """Effective limits for one knowledge base: the global caps and the
+        base's own limits, whichever is stricter. A missing value means
+        unlimited on that axis."""
+        local = meta or {}
+        counts = [
+            int(value) for value in (await Config.get('knowledge.max_file_count'), local.get('max_file_count')) if value
+        ]
+        sizes = [
+            int(value) for value in (await Config.get('knowledge.max_file_size'), local.get('max_file_size')) if value
+        ]
+        return {'max_file_count': min(counts, default=None), 'max_file_size': min(sizes, default=None)}
+
+    async def get_file_count_by_id(
+        self,
+        knowledge_id: str,
+        include_pending: bool = False,
+        exclude_file_ids: list[str] | None = None,
+        db: Optional[AsyncSession] = None,
+    ) -> int:
+        async with get_async_db_context(db) as db:
+            linked = select(KnowledgeFile.file_id.label('file_id')).where(KnowledgeFile.knowledge_id == knowledge_id)
+            if include_pending:
+                pending = select(File.id.label('file_id')).where(
+                    File.meta['data']['knowledge_id'].as_string() == knowledge_id,
+                    File.data['status'].as_string().in_(['pending', 'processing']),
+                )
+                linked = linked.union(pending)
+            files = linked.subquery()
+            stmt = select(func.count()).select_from(files)
+            if exclude_file_ids:
+                stmt = stmt.where(files.c.file_id.notin_(exclude_file_ids))
+            return (await db.execute(stmt)).scalar_one()
+
     async def get_file_metadatas_by_id(
         self, knowledge_id: str, db: Optional[AsyncSession] = None
     ) -> list[FileMetadataResponse]:

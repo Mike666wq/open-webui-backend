@@ -5,12 +5,13 @@ it covers every test module that does not import the app. ``runtime`` runs the
 modules that do (FastAPI / SQLAlchemy / typer) inside the pinned backend image.
 Every module under ``tests/`` belongs to exactly one layer.
 
-As of upstream 0.13.5 every module in ``tests/`` is dependency-free: the
+As of upstream 0.13.5 almost every module in ``tests/`` is dependency-free: the
 fork's application-level chat tests were deleted with the write path upstream
 replaced, and that coverage now lives in the script suites that the
 ``resource-lifecycle`` job runs (``test_resource_lifecycle`` and friends). The
-``runtime`` layer is kept so a future app-dependent module has an explicit home
-instead of silently breaking ``checks``.
+``runtime`` layer holds the modules that do import the app — see
+``RUNTIME_MODULES`` — so they have an explicit home instead of silently
+breaking ``checks``.
 
 A layer fails on any error, including an import error, and on any skipped test:
 a missing dependency must never be hidden as a skip. If a new test module needs
@@ -33,9 +34,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = REPO_ROOT / 'tests'
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+# RUNTIME_MODULES are bare module names, so they must resolve from tests/.
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
 # Modules that import the application (and therefore need the runtime image).
-RUNTIME_MODULES: tuple[str, ...] = ()
+RUNTIME_MODULES: tuple[str, ...] = (
+    'test_knowledge_file_limits',
+    'test_missing_rebase_routes',
+)
 
 
 def _short(module: str) -> str:

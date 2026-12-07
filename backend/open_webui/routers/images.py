@@ -41,6 +41,7 @@ from open_webui.utils.images.comfyui import (
     comfyui_edit_image,
     comfyui_upload_image,
 )
+from open_webui.utils.images.connections import get_image_models
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.media_assignment import normalize_base_url, redact_secrets, restore_secrets
 from open_webui.utils.providers import (
@@ -568,6 +569,17 @@ async def get_models(request: Request, user=Depends(get_verified_user)):
             status_code=400,
             detail=ERROR_MESSAGES.DEFAULT(e, 'Failed to retrieve image generation models'),
         )
+
+
+def public_image_model(model: dict) -> dict:
+    """A model without the connection it came from; that one carries the connection's key."""
+    return {key: value for key, value in model.items() if key != 'connection'}
+
+
+@router.get('/connections/models')
+async def get_connection_models(request: Request, user=Depends(get_admin_user)):
+    """Every model the enabled connections offer, whoever may use them, for choosing the default model."""
+    return [public_image_model(model) for model in await get_image_models(request, user, bypass_access=True)]
 
 
 class CreateImageForm(BaseModel):
