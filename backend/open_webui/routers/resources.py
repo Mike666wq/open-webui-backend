@@ -183,11 +183,15 @@ class LegacyDelete(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=500)
     type: Kind
     permanent: bool = False
+    # Shared content is recycled only after the caller confirms it affects the
+    # other members; the old body carried no way to say so, so a shared and
+    # non-empty knowledge base could never be deleted from this route.
+    confirm_shared: bool = False
 
 
-async def legacy_action(body, action, user, db):
+async def legacy_action(body, action, user, db, options=None):
     preview = await service.make_preview(db, user, action,
-        [{'id': id, 'type': body.type} for id in body.ids], {})
+        [{'id': id, 'type': body.type} for id in body.ids], options or {})
     if not preview['allowed']:
         raise HTTPException(409, {'reason': 'No eligible resources', 'items': preview['items']})
     task = await service.submit(db, user, preview['id'], service.uid())
@@ -202,7 +206,8 @@ async def legacy_action(body, action, user, db):
 
 @router.post('/delete')
 async def legacy_delete(body: LegacyDelete, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
-    return await legacy_action(body, 'purge' if body.permanent else 'recycle', user, db)
+    return await legacy_action(body, 'purge' if body.permanent else 'recycle', user, db,
+                               {'include_shared': body.confirm_shared})
 
 
 @router.post('/restore')

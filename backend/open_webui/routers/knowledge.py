@@ -1825,6 +1825,10 @@ async def remove_file_from_knowledge_by_id(
 async def delete_knowledge_by_id(
     request: Request,
     id: str,
+    confirm_shared: bool = Query(
+        False,
+        description='Confirm that deleting a shared knowledge base and its documents affects all members.',
+    ),
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -1854,7 +1858,7 @@ async def delete_knowledge_by_id(
         )
 
     from open_webui.utils.resource_service import legacy_delete
-    return await legacy_delete(user, 'knowledge', id)
+    return await legacy_delete(user, 'knowledge', id, options={'include_shared': confirm_shared})
 
 
 # Reset Knowledge By Id
@@ -2601,17 +2605,21 @@ async def delete_knowledge_directory(
     id: str,
     dir_id: str,
     move_files: bool = Query(True, description='If true, move contained files to parent. If false, delete them.'),
+    confirm_shared: bool = Query(
+        False,
+        description='Confirm that deleting a shared directory and its contents affects all members.',
+    ),
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     await _verify_knowledge_write_access(id, user, db)
     await _verify_directory_in_knowledge(id, dir_id, db)
 
-    # Collect before delete_directory drops the KnowledgeFile rows
+    # Collect before the cleanup recycles the KnowledgeFile rows
     files = [] if move_files else await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
 
     from open_webui.utils.resource_service import knowledge_cleanup
-    await knowledge_cleanup(user, id, directory_ids=[dir_id], move_files=move_files)
+    await knowledge_cleanup(user, id, directory_ids=[dir_id], move_files=move_files, confirm_shared=confirm_shared)
 
     await publish_event(
         request,

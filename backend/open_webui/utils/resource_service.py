@@ -187,7 +187,23 @@ async def protections(db, row, kind, options):
         return reasons
     if kind in ASSOCIATIONS:
         parent = await db.get(models()['knowledge'], row.knowledge_id)
-        return await protections(db, parent, 'knowledge', options)
+        reasons = await protections(db, parent, 'knowledge', options)
+        if kind == 'knowledge_directory' and 'shared_confirmation_required' in reasons:
+            # A folder delete only destroys documents when the contents are
+            # deleted as well; an empty folder (or one whose contents are moved
+            # to the parent) leaves every document in place. Requiring the
+            # shared confirmation there made the folder undeletable: the delete
+            # route had no confirm_shared option, so the client had nowhere to
+            # confirm and the request failed with 409 no matter what the user
+            # clicked. Deleting a folder that does destroy documents still
+            # needs the explicit confirmation.
+            descendants = await knowledge_descendants(db, row)
+            destroys_documents = not options.get('move_files') and any(
+                member_kind == 'knowledge_file' for member_kind, _ in descendants
+            )
+            if not destroys_documents:
+                reasons = [reason for reason in reasons if reason != 'shared_confirmation_required']
+        return reasons
     if kind == 'chat':
         from open_webui.models.chat_messages import ChatMessage
         from open_webui.tasks import item_tasks
@@ -233,7 +249,19 @@ async def protections(db, row, kind, options):
             shared = shared or bool(row.share_id)
         if kind == 'share':
             shared = True
-        if shared and not options.get('include_shared'):
+        if kind == 'knowledge' and shared and not options.get('include_shared'):
+            # An empty knowledge base has no document to take away from its
+            # members, and neither the delete route nor the recycle-bin call
+            # carried a confirmation flag, so those bases could not be deleted
+            # at all (only 409 'shared_confirmation_required'). Keep the
+            # confirmation for a base that actually holds documents.
+            from open_webui.models.knowledge import KnowledgeFile
+            holds_documents = bool(await db.scalar(select(KnowledgeFile.id).where(
+                KnowledgeFile.knowledge_id == row.id,
+            ).limit(1)))
+            if holds_documents:
+                reasons.append('shared_confirmation_required')
+        elif shared and not options.get('include_shared'):
             reasons.append('shared_confirmation_required')
     if kind == 'file':
         from open_webui.utils.knowledge_import_lifecycle import has_managed_marker

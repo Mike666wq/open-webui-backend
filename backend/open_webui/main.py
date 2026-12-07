@@ -396,6 +396,14 @@ https://github.com/open-webui/open-webui
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Recycled and purging rows must stay out of every list, deep link, search
+    # and write. The guard is a Session event listener, so it has to be
+    # installed before the first request; without it a deleted resource keeps
+    # showing up (a deleted knowledge directory kept reappearing in its folder
+    # tree after the 0.13.5 rebase dropped this call).
+    from open_webui.utils.resource_visibility import install_resource_visibility
+
+    install_resource_visibility()
     app.state.main_loop = asyncio.get_running_loop()
 
     if THREAD_POOL_SIZE and THREAD_POOL_SIZE > 0:
@@ -547,6 +555,21 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning(f'License data retrieval failed during startup: {e}')
 
+    # Background loops. The 0.13.5 rebase dropped this block, so nothing ever
+    # consumed a queue it did not own:
+    #   * recording_worker drains the durable transcription queue (a queued
+    #     recording simply sat there, never claimed);
+    #   * resource_worker is the recycle bin's clock: `maintenance_tick` purges
+    #     entries past their seven-day retention, retries a purge that lost an
+    #     external service, and drops abandoned previews;
+    #   * call_retention_worker expires stored provider-call receipts.
+    from open_webui.models.provider_calls import call_retention_worker
+    from open_webui.utils.recordings import recording_worker
+    from open_webui.utils.resource_service import resource_worker
+
+    app.state.recording_worker = asyncio.create_task(recording_worker(app))
+    app.state.resource_worker = asyncio.create_task(resource_worker())
+    app.state.provider_call_retention = asyncio.create_task(call_retention_worker())
     app.state.startup_complete = True
     await publish_event(request, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
 
@@ -586,6 +609,12 @@ async def lifespan(app: FastAPI):
 
     if hasattr(app.state, 'prefetch_tool_servers'):
         app.state.prefetch_tool_servers.cancel()
+
+    for name in ('recording_worker', 'resource_worker', 'provider_call_retention'):
+        worker = getattr(app.state, name, None)
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
