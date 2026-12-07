@@ -24,6 +24,29 @@ RETENTION = 7 * 86400
 KINDS = ('chat', 'file', 'note', 'knowledge', 'share', 'channel')
 ASSOCIATIONS = ('knowledge_file', 'knowledge_directory')
 
+# ``impact_version`` hashes everything an operation touches: attachments,
+# grants, pinned notes, directory members. A preview therefore goes stale
+# whenever something re-indexes or another member edits the same resource, and
+# the queued task fails with this reason. It says nothing is wrong with the
+# resource itself, only that the preview has to be recomputed — so both the
+# interactive delete and the expiry queue retry it instead of treating it as a
+# final answer. Every other failure reason keeps the old behaviour.
+STALE_PREVIEW_REASON = 'resource_changed_preview_again'
+# Two things bound this: the delay list (five retries, 14.5s in total) and the
+# wall clock. The delays are sized to fit the budget deliberately — production
+# needed 10-12s for an index to settle, so a shorter sequence left the last
+# retry unable to succeed. It only ever runs after the failure was confirmed to
+# be a stale preview, so a normal delete never waits.
+PREVIEW_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 7.0)
+PREVIEW_RETRY_BUDGET = 15.0
+
+# Expiry purges retry on their own. A long failure history must not turn into a
+# 30-second retry storm: production stacked 8140 attempts on one entry because
+# the queue reset the task to pending and replayed a payload whose version could
+# never match again.
+PURGE_RETRY_BASE = 60
+PURGE_RETRY_MAX = 1800
+
 
 def now():
     return int(time.time())
@@ -31,6 +54,46 @@ def now():
 
 def uid():
     return str(uuid.uuid4())
+
+
+def stale_preview_error(exc) -> bool:
+    """True when a failed operation only needs its impact preview recomputed."""
+    if not isinstance(exc, HTTPException) or exc.status_code != 409:
+        return False
+    detail = exc.detail
+    if isinstance(detail, dict) and isinstance(detail.get('results'), list):
+        # A partial run already recycled something. Re-previewing would report
+        # those items as 'already_recycled' and the retry would fail on the
+        # protection check instead, so only a uniformly stale failure retries.
+        results = detail['results']
+        return bool(results) and all(
+            not item.get('success') and item.get('reason') == STALE_PREVIEW_REASON
+            for item in results
+        )
+    return STALE_PREVIEW_REASON in json.dumps(detail, default=str)
+
+
+async def retry_stale_preview(operation):
+    """Run one preview+task cycle, re-previewing while the version is stale.
+
+    ``operation`` is a zero-argument coroutine factory so the whole cycle — a
+    fresh preview, a fresh task and its execution — is repeated. The delay list
+    is sized to fit the budget, so every scheduled retry runs; the deadline only
+    stops further retries once the budget is already spent (a slow attempt must
+    not make the request outlive it). The last 409 is raised unchanged when
+    retries are exhausted, so callers keep their old error contract.
+    """
+    deadline = time.monotonic() + PREVIEW_RETRY_BUDGET
+    delays = list(PREVIEW_RETRY_DELAYS)
+    while True:
+        try:
+            return await operation()
+        except HTTPException as exc:
+            delay = delays.pop(0) if delays else None
+            if delay is None or not stale_preview_error(exc) or time.monotonic() >= deadline:
+                raise
+            log.info('Impact preview went stale; re-previewing in %ss (%s)', delay, exc.detail)
+            await asyncio.sleep(delay)
 
 
 def models():
@@ -996,17 +1059,29 @@ async def deliver_task_events(task_id):
 
 async def legacy_delete(user, kind, resource_id, *, options=None):
     """Old DELETE routes use the same policy, never an irreversible shortcut."""
-    async with get_async_db() as db:
-        preview = await make_preview(db, user, 'recycle', [{'type': kind, 'id': resource_id}], options or {}, knowledge_write=kind == 'knowledge')
-        if not preview['allowed']:
-            raise HTTPException(409, {'reason': 'protected_resource', 'items': preview['items']})
-        task = await submit(db, user, preview['id'], uid())
-        task_id = task.id
+
+    async def cycle():
+        async with get_async_db() as db:
+            preview = await make_preview(db, user, 'recycle', [{'type': kind, 'id': resource_id}], options or {}, knowledge_write=kind == 'knowledge')
+            if not preview['allowed']:
+                raise HTTPException(409, {'reason': 'protected_resource', 'items': preview['items']})
+            task = await submit(db, user, preview['id'], uid())
+            task_id = task.id
+        return await complete_task(task_id, 'resource_operation_failed')
+
+    return await retry_stale_preview(cycle)
+
+
+async def complete_task(task_id, reason=None):
+    """Execute a submitted task and insist it finished; a retryable 409 passes."""
     await run_task(task_id)
     async with get_async_db() as db:
         task = await db.get(ResourceTask, task_id)
         if task.state != 'completed':
-            raise HTTPException(409, {'reason': 'resource_operation_failed', 'results': task.results})
+            detail = {'results': task.results}
+            if reason:
+                detail = {'reason': reason, **detail}
+            raise HTTPException(409, detail)
     return True
 
 
@@ -1015,52 +1090,98 @@ async def legacy_delete_many(user, kind, ids, *, options=None):
         return True
     if len(ids) > 500:
         raise HTTPException(409, 'Use paginated Resources & Storage cleanup for more than 500 items')
-    async with get_async_db() as db:
-        preview = await make_preview(db, user, 'recycle', [{'type': kind, 'id': id} for id in ids], options or {})
-        if preview['allowed'] != len(ids):
-            raise HTTPException(409, {'reason': 'Some items are protected; review Resources & Storage', 'items': preview['items']})
-        task = await submit(db, user, preview['id'], uid())
-        task_id = task.id
-    await run_task(task_id)
-    async with get_async_db() as db:
-        task = await db.get(ResourceTask, task_id)
-        if task.state != 'completed':
-            raise HTTPException(409, {'results': task.results})
-    return True
+
+    async def cycle():
+        async with get_async_db() as db:
+            preview = await make_preview(db, user, 'recycle', [{'type': kind, 'id': id} for id in ids], options or {})
+            if preview['allowed'] != len(ids):
+                raise HTTPException(409, {'reason': 'Some items are protected; review Resources & Storage', 'items': preview['items']})
+            task = await submit(db, user, preview['id'], uid())
+            task_id = task.id
+        return await complete_task(task_id)
+
+    return await retry_stale_preview(cycle)
 
 
 async def knowledge_cleanup(user, knowledge_id, *, file_ids=(), directory_ids=(), move_files=False, confirm_shared=False):
     """All old detach/reset/sync paths retain associations for seven days."""
     from open_webui.models.knowledge import KnowledgeDirectory, KnowledgeFile
-    async with get_async_db() as db:
-        await owned_row(db, user, 'knowledge', knowledge_id, knowledge_write=True)
-        dirs = (await db.scalars(select(KnowledgeDirectory).where(
-            KnowledgeDirectory.knowledge_id == knowledge_id, KnowledgeDirectory.id.in_(directory_ids),
-        ))).all()
-        selected_dirs = {row.id for row in dirs}
-        roots = [row for row in dirs if row.parent_id not in selected_dirs]
-        covered = set()
-        if not move_files:
-            for root in roots:
-                covered.update(row.id for kind, row in await knowledge_descendants(db, root) if kind == 'knowledge_file')
-        links = (await db.scalars(select(KnowledgeFile).where(
-            KnowledgeFile.knowledge_id == knowledge_id, KnowledgeFile.file_id.in_(file_ids),
-        ))).all()
-        items = [{'type': 'knowledge_directory', 'id': row.id} for row in roots]
-        items.extend({'type': 'knowledge_file', 'id': row.id} for row in links if row.id not in covered)
-        if not items:
-            return True
-        preview = await make_preview(db, user, 'recycle', items,
-                                     {'move_files': move_files, 'include_shared': confirm_shared}, knowledge_write=True)
-        if preview['allowed'] != len(items):
-            raise HTTPException(409, {'reason': 'Protected knowledge content; review impact first', 'items': preview['items']})
-        task = await submit(db, user, preview['id'], uid())
-        task_id = task.id
-    await run_task(task_id)
-    async with get_async_db() as db:
-        task = await db.get(ResourceTask, task_id)
-        if task.state != 'completed':
-            raise HTTPException(409, {'reason': 'Knowledge cleanup incomplete; inspect tasks', 'results': task.results})
+
+    async def cycle():
+        async with get_async_db() as db:
+            await owned_row(db, user, 'knowledge', knowledge_id, knowledge_write=True)
+            dirs = (await db.scalars(select(KnowledgeDirectory).where(
+                KnowledgeDirectory.knowledge_id == knowledge_id, KnowledgeDirectory.id.in_(directory_ids),
+            ))).all()
+            selected_dirs = {row.id for row in dirs}
+            roots = [row for row in dirs if row.parent_id not in selected_dirs]
+            covered = set()
+            if not move_files:
+                for root in roots:
+                    covered.update(row.id for kind, row in await knowledge_descendants(db, root) if kind == 'knowledge_file')
+            links = (await db.scalars(select(KnowledgeFile).where(
+                KnowledgeFile.knowledge_id == knowledge_id, KnowledgeFile.file_id.in_(file_ids),
+            ))).all()
+            items = [{'type': 'knowledge_directory', 'id': row.id} for row in roots]
+            items.extend({'type': 'knowledge_file', 'id': row.id} for row in links if row.id not in covered)
+            if not items:
+                return True
+            preview = await make_preview(db, user, 'recycle', items,
+                                         {'move_files': move_files, 'include_shared': confirm_shared}, knowledge_write=True)
+            if preview['allowed'] != len(items):
+                raise HTTPException(409, {'reason': 'Protected knowledge content; review impact first', 'items': preview['items']})
+            task = await submit(db, user, preview['id'], uid())
+            task_id = task.id
+        return await complete_task(task_id, 'Knowledge cleanup incomplete; inspect tasks')
+
+    return await retry_stale_preview(cycle)
+
+
+def purge_retry_delay(retries: int) -> int:
+    """Backoff before the n-th self-healing retry of an expiry purge."""
+    return min(PURGE_RETRY_MAX, PURGE_RETRY_BASE * (2 ** max(0, min(int(retries or 0), 10))))
+
+
+def stale_preview_failures(task) -> list[dict]:
+    """Failed items whose only problem was a stale impact preview.
+
+    The terminal state is deliberately not consulted: a task can stop as
+    ``failed``, ``partial`` *and* ``completed`` while carrying a failed result
+    (production showed 49 ``completed`` tasks with ``success: false``), and all
+    three used to be read as "nothing left to do".
+    """
+    return [item for item in (task.results or [])
+            if not item.get('success') and item.get('reason') == STALE_PREVIEW_REASON]
+
+
+async def retry_stranded_purge(db, task, entry, row) -> bool:
+    """Re-arm an expiry purge that stopped on a stale preview.
+
+    Replaying the stored payload is useless: it carries the ``impact_version``
+    the preview was computed with, so once that hashes differently the task can
+    never match again — the loop that produced 8140 attempts. The fix refreshes
+    the version (and title/size) at retry time and spaces attempts out.
+
+    Returns True when the task was put back to ``pending``.
+    """
+    if not stale_preview_failures(task):
+        return False
+    # A retained attachment cannot be purged before its parent; the existing
+    # dependency logic handles that, retrying would only spin.
+    if entry.type == 'file' and await references(db, entry.resource_id):
+        return False
+    retries = int((task.payload or {}).get('retries', 0))
+    if task.updated_at + purge_retry_delay(retries) > now():
+        return False
+    if retries >= 4:
+        log.error('Expiry purge for %s:%s still retrying after %s stale previews',
+                  entry.type, entry.resource_id, retries)
+    item = {**describe(row, entry.type, entry), 'allowed': True, 'reasons': [], 'entry_id': entry.id,
+            **({'scope': 'global'} if entry.type == 'channel' else {})}
+    item['version'], _ = await impact_version(db, row, entry.type, entry, entry.user_id)
+    task.payload = {**(task.payload or {}), 'items': [item], 'retries': retries + 1}
+    task.results = []
+    task.state, task.lease_until, task.attempts, task.updated_at = 'pending', 0, 0, now()
     return True
 
 
@@ -1076,11 +1197,17 @@ async def maintenance_tick():
         # item is already in 'purging', rather than silently getting stranded.
         failed_purges = (await db.scalars(select(ResourceTask).where(
             ResourceTask.action == 'purge', ResourceTask.state.in_(('failed', 'partial')),
-            ResourceTask.updated_at < now() - 60,
+            ResourceTask.updated_at < now() - PURGE_RETRY_BASE,
         ).limit(20))).all()
         for task in failed_purges:
+            retries = int((task.payload or {}).get('retries', 0))
+            if task.updated_at + purge_retry_delay(retries) > now():
+                continue
             if any(item.data.get('purge_task') == task.id for item in (await db.scalars(select(ResourceEntry).where(ResourceEntry.state == 'purging'))).all()):
                 task.state, task.lease_until = 'pending', 0
+                # The resumed purge is fenced by 'resuming', but the backoff
+                # still has to grow or a broken dependency keeps the worker busy.
+                task.payload = {**(task.payload or {}), 'retries': retries + 1}
                 task_ids.append(task.id)
         entries = (await db.scalars(select(ResourceEntry).where(
             ResourceEntry.state.in_(('recycled', 'paused')), ResourceEntry.expires_at <= now(),
@@ -1098,12 +1225,15 @@ async def maintenance_tick():
                 key = f'expiry:{entry.id}:{entry.generation}'
                 old_task = await db.scalar(select(ResourceTask).where(ResourceTask.user_id == entry.user_id, ResourceTask.key == key))
                 if old_task:
-                    if old_task.state in ('failed', 'partial') and old_task.updated_at < now() - 60:
-                        # A parent may have been purged after its attachment was
-                        # retained. Recheck before retrying that dependency.
-                        if entry.type != 'file' or not await references(db, entry.resource_id):
-                            old_task.state, old_task.lease_until = 'pending', 0
-                            task_ids.append(old_task.id)
+                    if old_task.state in ('pending', 'running'):
+                        # The runner already owns this task.
+                        continue
+                    # A purge that stopped on a stale preview is not finished
+                    # with the entry: re-arm it with a fresh version instead of
+                    # reading the terminal state as "nothing left to do", which
+                    # is what stranded expired entries forever.
+                    if await retry_stranded_purge(db, old_task, entry, row):
+                        task_ids.append(old_task.id)
                     continue
                 item = {**describe(row, entry.type, entry), 'allowed': True, 'reasons': [], 'entry_id': entry.id,
                         **({'scope': 'global'} if entry.type == 'channel' else {})}

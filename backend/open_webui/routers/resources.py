@@ -190,18 +190,23 @@ class LegacyDelete(BaseModel):
 
 
 async def legacy_action(body, action, user, db, options=None):
-    preview = await service.make_preview(db, user, action,
-        [{'id': id, 'type': body.type} for id in body.ids], options or {})
-    if not preview['allowed']:
-        raise HTTPException(409, {'reason': 'No eligible resources', 'items': preview['items']})
-    task = await service.submit(db, user, preview['id'], service.uid())
-    await service.run_task(task.id)
-    await db.refresh(task)
-    count = sum(r['success'] for r in task.results)
-    if not count:
-        raise HTTPException(409, {'results': task.results})
-    return {'restored' if action == 'restore' else 'deleted': count,
-            'permanent': action == 'purge', 'results': task.results, 'task_id': task.id}
+    async def cycle():
+        # A fresh preview each attempt: the version hashed into the preview is
+        # what expired, and replaying it can never match again.
+        preview = await service.make_preview(db, user, action,
+            [{'id': id, 'type': body.type} for id in body.ids], options or {})
+        if not preview['allowed']:
+            raise HTTPException(409, {'reason': 'No eligible resources', 'items': preview['items']})
+        task = await service.submit(db, user, preview['id'], service.uid())
+        await service.run_task(task.id)
+        await db.refresh(task)
+        count = sum(r['success'] for r in task.results)
+        if not count:
+            raise HTTPException(409, {'results': task.results})
+        return {'restored' if action == 'restore' else 'deleted': count,
+                'permanent': action == 'purge', 'results': task.results, 'task_id': task.id}
+
+    return await service.retry_stale_preview(cycle)
 
 
 @router.post('/delete')
