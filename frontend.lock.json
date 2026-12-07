@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "sourceRepository": "Mike666wq/open-webui-frontend",
-  "sourceCommit": "03e46ef2a72ade7b2e420b4f148e8d8f9b83f12c",
+  "sourceCommit": "4e495f782d457b8973801196a34438719032f8cb",
   "upstreamVersion": "0.13.5",
   "upstreamCommit": "926f826eaef6179c092a936eede6c7363e425975",
-  "archiveSha256": "7d6f0dda6fbdc9ac1f26b2395d7de4aa11e821cec2aa12acdbf0861b57b641f7",
-  "manifestSha256": "7cbde25027ef858813df23384338a47c8d02fb5b9d054ad8aaef93a058ec7de1",
-  "archiveUrl": "https://github.com/Mike666wq/open-webui-frontend/releases/download/frontend-03e46ef2a72a/open-webui-frontend.zip"
+  "archiveSha256": "adf7a9d27fcf4bbf6ad34dcb0c85dc3bceef8c0376a8ddb0e606ddd9d161441e",
+  "manifestSha256": "8cf68c3cffc07dc9fa4b3a018a2c0170098b5530a514a9471b47b9c92aafca62",
+  "archiveUrl": "https://github.com/Mike666wq/open-webui-frontend/releases/download/frontend-4e495f782d45/open-webui-frontend.zip"
 }
