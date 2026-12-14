@@ -289,6 +289,82 @@ async def references(db, file_id, exclude=()):
                 refs.add((kind, values[1]))
     return sorted(refs)
 
+
+def _protects_reference(entry) -> bool:
+    """True while a recycle entry can still bring its resource back.
+
+    ``purging`` counts too: the link's own purge is in flight, so the file
+    waits a tick instead of racing the delete of the association row.
+    """
+    if entry is None:
+        return False
+    if entry.state == 'active' or entry.state == 'purging':
+        return True
+    if entry.state in ('recycled', 'paused'):
+        return entry.expires_at > now()
+    return False
+
+
+async def blocking_references(db, file_id):
+    """References that still protect a recycled file from permanent deletion.
+
+    ``references`` is deliberately conservative: a ``knowledge_file`` row
+    counts as a reference even after the link was detached, because the row is
+    kept for seven days so a restore can put the file back. But once that link
+    (or the knowledge base recycled as a unit) has expired or is being purged,
+    it can restore nothing — the row simply has not been removed yet because
+    its parent's purge runs in the same tick or later. Treating it as a live
+    reference made expiry answer ``409 referenced`` forever while it waited for
+    that very purge to happen.
+
+    A reference blocks while the side that could bring the file back is live,
+    still restorable, or being purged. Non-knowledge references are never
+    relaxed here.
+    """
+    refs = await references(db, file_id)
+    if not refs:
+        return []
+    from open_webui.models.knowledge import KnowledgeFile
+    blocking = set()
+    for kind, parent in refs:
+        if kind != 'knowledge':
+            blocking.add((kind, parent))
+            continue
+        links = (await db.scalars(select(KnowledgeFile).where(
+            KnowledgeFile.file_id == file_id, KnowledgeFile.knowledge_id == parent,
+        ))).all()
+        if not links:
+            # ``references`` also matches IDs embedded in old JSON; keep those.
+            blocking.add((kind, parent))
+            continue
+        for link in links:
+            link_entry = await entry_for(db, 'knowledge_file', link.id)
+            if link_entry is not None:
+                if _protects_reference(link_entry):
+                    blocking.add((kind, parent))
+                continue
+            # A knowledge base recycled as a unit keeps its relation rows
+            # without link entries; the base's entry is the restorable side.
+            base_entry = await entry_for(db, 'knowledge', parent)
+            if base_entry is None:
+                if await db.get(models()['knowledge'], parent) is not None:
+                    blocking.add((kind, parent))
+            elif _protects_reference(base_entry):
+                blocking.add((kind, parent))
+    return sorted(blocking)
+
+
+async def purge_protections(db, row, kind):
+    """Reasons a permanent delete must refuse now.
+
+    Shared by the impact preview, the expiry queue and ``purge`` itself so the
+    answer a user sees is the answer the execution gives.
+    """
+    reasons = []
+    if kind == 'file' and await blocking_references(db, row.id):
+        reasons.append('referenced')
+    return reasons
+
 # How long an unfinished generation may sit untouched before it stops counting
 # as "in progress". A streaming reply updates its row continuously, so this
 # only ever expires work that is already dead.
@@ -462,10 +538,9 @@ async def attachment_impact(db, row, kind, user_id):
     return sorted(impacts, key=lambda item: item['id'])
 
 
-async def impact_version(db, row, kind, entry, user_id):
+async def _version_digest(db, row, kind, entry, user_id, refs):
     from open_webui.models.access_grants import AccessGrant
     from open_webui.models.notes import PinnedNote
-    refs = await references(db, row.id) if kind == 'file' else []
     attachments = await attachment_impact(db, row, kind, user_id) if kind in ('chat', 'knowledge', 'note', 'knowledge_file') else []
     grants = list((await db.execute(select(AccessGrant.id).where(
         AccessGrant.resource_type == ('shared_chat' if kind == 'share' else kind),
@@ -479,6 +554,24 @@ async def impact_version(db, row, kind, entry, user_id):
                             await attachment_impact(db, member, member_kind, user_id) if member_kind == 'knowledge_file' else []])
     value = [stamp(row, entry), refs, attachments, grants, sorted(pins), members]
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest(), attachments
+
+
+async def impact_version(db, row, kind, entry, user_id):
+    refs = await references(db, row.id) if kind == 'file' else []
+    return await _version_digest(db, row, kind, entry, user_id, refs)
+
+
+async def purge_version(db, row, kind, entry, user_id):
+    """impact_version for a purge: the raw reference set is left out.
+
+    Purging the entry that owns a retained attachment deletes its
+    ``knowledge_file`` row, and that is the expected dependency order. Hashing
+    those rows made the attachment's own purge answer
+    ``resource_changed_preview_again`` for a change the purge it was waiting
+    for had just made. ``purge_protections`` is still evaluated at execution
+    time, so a new live reference cannot slip through.
+    """
+    return await _version_digest(db, row, kind, entry, user_id, [])
 
 
 async def list_resources(db, user, filters=None, *, all_results=False):
@@ -603,6 +696,11 @@ async def make_preview(db, user, action, items, options, filters=None, *, knowle
                             raise HTTPException(404, 'Resource not found')
 
                     reasons = await protections(db, row, kind, options) if action == 'recycle' else []
+                    if action == 'purge':
+                        # A purge preview used to answer allowed=true for a file
+                        # that was still referenced, and execution then raised
+                        # 409 'referenced'. Use the same check on both sides.
+                        reasons.extend(await purge_protections(db, row, kind))
                     if action == 'restore':
                         if not entry or entry.state not in ('recycled', 'paused') or entry.expires_at <= now():
                             reasons.append('not_restorable_or_expired')
@@ -613,7 +711,8 @@ async def make_preview(db, user, action, items, options, filters=None, *, knowle
                     if action == 'recycle' and kind != 'channel' and entry and entry.state in ('recycled', 'purging', 'paused'):
                         reasons.append('already_recycled')
                     item_result = {**describe(row, kind, entry), 'reasons': reasons, 'allowed': not reasons}
-                    item_result['version'], attachments = await impact_version(db, row, kind, entry, user.id)
+                    version_fn = purge_version if action == 'purge' else impact_version
+                    item_result['version'], attachments = await version_fn(db, row, kind, entry, user.id)
                     if attachments:
                         item_result['recycled_files'] = sum(not f['reasons'] for f in attachments)
                         item_result['retained_files'] = sum(bool(f['reasons']) for f in attachments)
@@ -848,8 +947,7 @@ async def purge(db, row, kind, entry, checkpoint):
             steps['vector'] = True
             await checkpoint(steps)
     elif kind == 'file':
-        refs = await references(db, row.id)
-        if refs:
+        if await purge_protections(db, row, 'file'):
             raise HTTPException(409, 'referenced')
         from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
         from open_webui.storage.provider import Storage
@@ -1035,7 +1133,8 @@ async def run_task(task_id):
                         entry = await entry_for(db, local_kind, row.id, user.id)
                         resuming = bool(entry and action == 'purge' and entry.state == 'purging'
                                         and entry.data.get('purge_task') == task_id)
-                        current_version, _ = await impact_version(db, row, item['type'], entry, user.id)
+                        version_fn = purge_version if action == 'purge' else impact_version
+                        current_version, _ = await version_fn(db, row, item['type'], entry, user.id)
                         if current_version != item['version'] and not resuming:
                             raise HTTPException(409, 'resource_changed_preview_again')
                         if action == 'recycle':
@@ -1239,21 +1338,36 @@ def stale_preview_failures(task) -> list[dict]:
             if not item.get('success') and item.get('reason') == STALE_PREVIEW_REASON]
 
 
+def reference_blocked_failures(task) -> list[dict]:
+    """Failed items whose purge stopped only on a reference that may expire.
+
+    The reference is terminal while it is live or restorable; once it is gone
+    the same task becomes runnable again (see ``retry_stranded_purge``).
+    """
+    return [item for item in (task.results or [])
+            if not item.get('success') and item.get('reason') == 'referenced']
+
+
 async def retry_stranded_purge(db, task, entry, row) -> bool:
-    """Re-arm an expiry purge that stopped on a stale preview.
+    """Re-arm an expiry purge that stopped on a stale preview or a reference.
 
     Replaying the stored payload is useless: it carries the ``impact_version``
     the preview was computed with, so once that hashes differently the task can
     never match again — the loop that produced 8140 attempts. The fix refreshes
     the version (and title/size) at retry time and spaces attempts out.
 
+    A purge that answered ``409 referenced`` is also re-armed here, but only
+    once ``blocking_references`` says the protecting side expired or was
+    purged. While it is still protected this returns False without touching
+    the task, so an expired entry cannot turn into a retry loop.
+
     Returns True when the task was put back to ``pending``.
     """
-    if not stale_preview_failures(task):
+    if not (stale_preview_failures(task) or reference_blocked_failures(task)):
         return False
     # A retained attachment cannot be purged before its parent; the existing
     # dependency logic handles that, retrying would only spin.
-    if entry.type == 'file' and await references(db, entry.resource_id):
+    if entry.type == 'file' and await blocking_references(db, entry.resource_id):
         return False
     retries = int((task.payload or {}).get('retries', 0))
     if task.updated_at + purge_retry_delay(retries) > now():
@@ -1263,7 +1377,7 @@ async def retry_stranded_purge(db, task, entry, row) -> bool:
                   entry.type, entry.resource_id, retries)
     item = {**describe(row, entry.type, entry), 'allowed': True, 'reasons': [], 'entry_id': entry.id,
             **({'scope': 'global'} if entry.type == 'channel' else {})}
-    item['version'], _ = await impact_version(db, row, entry.type, entry, entry.user_id)
+    item['version'], _ = await purge_version(db, row, entry.type, entry, entry.user_id)
     task.payload = {**(task.payload or {}), 'items': [item], 'retries': retries + 1}
     task.results = []
     task.state, task.lease_until, task.attempts, task.updated_at = 'pending', 0, 0, now()
@@ -1328,20 +1442,49 @@ async def maintenance_tick():
             ResourceTask.action == 'purge', ResourceTask.state.in_(('failed', 'partial')),
             ResourceTask.updated_at < now() - PURGE_RETRY_BASE,
         ).limit(20))).all()
+        purging_entries = (await db.scalars(select(ResourceEntry).where(ResourceEntry.state == 'purging'))).all()
         for task in failed_purges:
             retries = int((task.payload or {}).get('retries', 0))
             if task.updated_at + purge_retry_delay(retries) > now():
                 continue
-            if any(item.data.get('purge_task') == task.id for item in (await db.scalars(select(ResourceEntry).where(ResourceEntry.state == 'purging'))).all()):
-                task.state, task.lease_until = 'pending', 0
-                # The resumed purge is fenced by 'resuming', but the backoff
-                # still has to grow or a broken dependency keeps the worker busy.
-                task.payload = {**(task.payload or {}), 'retries': retries + 1}
-                task_ids.append(task.id)
+            owner = next((entry for entry in purging_entries if entry.data.get('purge_task') == task.id), None)
+            if owner is None:
+                continue
+            if owner.type == 'file':
+                with including_recycled():
+                    file_row = await db.get(models()['file'], owner.resource_id)
+                if file_row is not None and await blocking_references(db, file_row.id):
+                    # Still protected by a live or restorable reference. It is
+                    # not a transient failure, so the backoff must not retry it
+                    # for ever; retry_stranded_purge re-arms it once the
+                    # protecting side is gone.
+                    continue
+            task.state, task.lease_until = 'pending', 0
+            # The resumed purge is fenced by 'resuming', but the backoff
+            # still has to grow or a broken dependency keeps the worker busy.
+            task.payload = {**(task.payload or {}), 'retries': retries + 1}
+            task_ids.append(task.id)
         await sweep_missing_entries(db)
         entries = (await db.scalars(select(ResourceEntry).where(
             ResourceEntry.state.in_(('recycled', 'paused')), ResourceEntry.expires_at <= now(),
         ).limit(50))).all()
+        # A retained attachment is purged after the entry that owns it: the
+        # knowledge (or detached link) row it references is removed by the
+        # parent's purge, which is what lets the file's own purge pass. Both
+        # expire together, so the order inside this batch decides whether the
+        # file fails once and waits out a full backoff.
+        by_id = {entry.id: entry for entry in entries}
+
+        def _parent_depth(entry):
+            seen, current, depth = {entry.id}, entry, 0
+            while True:
+                parent = by_id.get((current.data or {}).get('parent'))
+                if parent is None or parent.id in seen:
+                    return depth
+                seen.add(parent.id)
+                current, depth = parent, depth + 1
+
+        entries = sorted(entries, key=_parent_depth)
         from open_webui.models.users import Users
         with including_recycled():
             for entry in entries:
@@ -1352,6 +1495,12 @@ async def maintenance_tick():
                 if not row:
                     # Same outcome as the sweep, same audit trail.
                     mark_missing_resource(entry)
+                    continue
+                if await purge_protections(db, row, entry.type):
+                    # Live or still-restorable reference: do not queue a purge
+                    # that can only answer 409 (and used to be retried forever).
+                    # The reference's own expiry clears it and the next tick
+                    # picks the entry up again.
                     continue
                 key = f'expiry:{entry.id}:{entry.generation}'
                 old_task = await db.scalar(select(ResourceTask).where(ResourceTask.user_id == entry.user_id, ResourceTask.key == key))
@@ -1368,7 +1517,7 @@ async def maintenance_tick():
                     continue
                 item = {**describe(row, entry.type, entry), 'allowed': True, 'reasons': [], 'entry_id': entry.id,
                         **({'scope': 'global'} if entry.type == 'channel' else {})}
-                item['version'], _ = await impact_version(db, row, entry.type, entry, entry.user_id)
+                item['version'], _ = await purge_version(db, row, entry.type, entry, entry.user_id)
                 task = ResourceTask(id=uid(), user_id=entry.user_id, key=key, action='purge', state='pending',
                                     created_at=now(), updated_at=now(), lease_until=0, attempts=0,
                                     results=[], payload={'items': [item], 'options': {}})
