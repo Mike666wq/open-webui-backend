@@ -31,6 +31,7 @@ from open_webui.models.provider_connections import (
     new_provider_connection,
 )
 from open_webui.utils.provider_capabilities import (
+    INSTANCE_PURPOSES,
     normalize_model,
     normalize_whitelist_model,
     provider_family,
@@ -1804,6 +1805,76 @@ async def media_http_session(connection: ProviderConnection | None = None, *, ta
         trust_env=False,
     ) as session:
         yield session
+
+
+def instance_purpose_connection_ok(connection: ProviderConnection, purpose: str) -> bool:
+    """Whether a connection can serve an instance-wide purpose.
+
+    Instance purposes (embedding / transcription / speech / image) are assigned
+    once by an administrator and then used by every user holding the feature
+    permission. The connection must be shared and API-key based; per-user
+    AccessGrants are not consulted.
+    """
+    if purpose not in INSTANCE_PURPOSES:
+        return False
+    if not connection or not connection.is_active or connection.is_enabled is False:
+        return False
+    if connection.visibility != 'shared' or connection.auth_type != 'api_key':
+        return False
+    if not connection.credential:
+        return False
+    return service_enabled(connection, purpose)
+
+
+async def resolve_instance_media(model_id, purpose, db=None, *, allow_disabled=False):
+    """Resolve a stable ID for an instance-wide purpose without per-user grants.
+
+    Only the instance contract is checked: active, enabled, shared, API-key,
+    whitelisted model declaring the purpose and switched on. This is the same
+    contract the old `audio.stt.*` path had (configured once, used by all).
+    """
+    if purpose not in INSTANCE_PURPOSES:
+        raise HTTPException(400, 'Unsupported instance purpose')
+    async with _provider_db_scope(db) as session:
+        connection_id, upstream_id = parse_model_id(model_id)
+        connection = await session.get(ProviderConnection, connection_id)
+        if connection is None or not connection.is_active:
+            raise HTTPException(404, 'Provider connection not found')
+        if connection.visibility != 'shared':
+            raise HTTPException(404, 'Instance purposes require a shared provider connection')
+        if connection.is_enabled is False:
+            raise HTTPException(404, 'Provider connection is disabled')
+        if not allow_disabled and model_id in await disabled_provider_model_ids(session):
+            raise HTTPException(404, 'Provider model not found')
+        if connection.auth_type != 'api_key' or not connection.credential:
+            raise HTTPException(400, 'This connection does not support media API calls')
+        if not service_enabled(connection, purpose):
+            raise HTTPException(400, 'This service is disabled on the provider connection')
+        models = await connection_models(connection, session)
+        model = next((m for m in models if m['upstream_id'] == upstream_id), None)
+        if not model or (not allow_disabled and not model.get('enabled', True)) or purpose not in model.get('uses', {}):
+            raise HTTPException(400, 'Select a model supporting this purpose')
+        return ResolvedProviderModel(connection, upstream_id, None, model)
+
+
+async def get_instance_media_api_connection(connection_id, db=None):
+    """Load the credential of a shared connection backing an instance purpose."""
+    if not connection_id:
+        raise HTTPException(400, 'Select a provider connection for this media feature')
+    async with _provider_db_scope(db) as session:
+        connection = await session.get(ProviderConnection, connection_id)
+        if connection is None or not connection.is_active:
+            raise HTTPException(404, 'Provider connection not found')
+        if connection.visibility != 'shared':
+            raise HTTPException(404, 'Instance purposes require a shared provider connection')
+        if connection.is_enabled is False:
+            raise HTTPException(404, 'Provider connection is disabled')
+        if connection.auth_type != 'api_key' or not connection.credential:
+            raise HTTPException(
+                400,
+                'Media features require the provider API-key connection. Account sign-in only covers supported text inference.',
+            )
+        return connection, decrypt_credential(connection.credential)
 
 
 async def resolve_media_model(model_id, user, purpose, db=None, *, allow_disabled=False):

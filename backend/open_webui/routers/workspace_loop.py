@@ -169,6 +169,12 @@ async def _embedding_readiness(request: Request) -> dict:
     elif engine == 'azure_openai':
         ready = bool(model and azure_key and azure_url)
         reason_code = None if ready else 'embedding_not_configured'
+    elif engine == 'provider':
+        from open_webui.utils.media_assignment import EMBEDDING, assignment_state
+
+        state = await assignment_state(EMBEDDING)
+        ready = bool(state.get('ready'))
+        reason_code = None if ready else 'embedding_not_configured'
     elif engine == '':
         ready = (not USE_SLIM) and callable(getattr(request.app.state, 'EMBEDDING_FUNCTION', None))
         reason_code = None if ready else 'embedding_not_configured'
@@ -193,7 +199,9 @@ async def _ensure_embedding_function(request: Request, readiness: dict) -> None:
         return
     model = readiness.get('model') or ''
     batch = int(await Config.get('rag.embedding_batch_size') or 10)
-    if engine == 'openai':
+    if engine == 'provider':
+        request.app.state.EMBEDDING_FUNCTION = get_embedding_function(engine, model, None, '', '', batch)
+    elif engine == 'openai':
         url = (await Config.get('rag.openai.api_base_url')) or ''
         key = (await Config.get('rag.openai.api_key')) or ''
         request.app.state.EMBEDDING_FUNCTION = get_embedding_function(engine, model, None, url, key, batch)

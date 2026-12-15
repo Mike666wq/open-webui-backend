@@ -38,17 +38,31 @@ from open_webui.utils.provider_capabilities import ADAPTER_PATHS
 # provider key and an engine in this codebase but no media adapter, so it is
 # listed and reported honestly rather than silently omitted — an invisible
 # purpose is exactly the corner this module exists to remove.
+EMBEDDING = 'embedding'
 TRANSCRIPTION = 'transcription'
 SPEECH = 'speech'
 IMAGE = 'image'
 REALTIME = 'realtime'
 
-PURPOSE_ORDER = (TRANSCRIPTION, SPEECH, IMAGE, REALTIME)
+PURPOSE_ORDER = (EMBEDDING, TRANSCRIPTION, SPEECH, IMAGE, REALTIME)
 
 PURPOSE_SPECS: dict[str, dict] = {
+    EMBEDDING: {
+        'prefix': 'rag.embedding',
+        'model_key': 'model',
+        'model_config_key': 'rag.embedding_model',
+        'connection_id_key': 'rag.embedding_provider_connection_id',
+        'label': '向量嵌入',
+        'media_purpose': EMBEDDING,
+        'engine_key': 'rag.embedding_engine',
+        'url_key': 'rag.openai.api_base_url',
+        'secret_key': 'rag.openai.api_key',
+    },
     TRANSCRIPTION: {
         'prefix': 'audio.stt',
         'model_key': 'model',
+        'model_config_key': 'audio.stt.model',
+        'connection_id_key': 'audio.stt.provider_connection_id',
         'label': '语音转写',
         'media_purpose': TRANSCRIPTION,
         'engine_key': 'audio.stt.engine',
@@ -58,6 +72,8 @@ PURPOSE_SPECS: dict[str, dict] = {
     SPEECH: {
         'prefix': 'audio.tts',
         'model_key': 'model',
+        'model_config_key': 'audio.tts.model',
+        'connection_id_key': 'audio.tts.provider_connection_id',
         'label': '语音合成',
         'media_purpose': SPEECH,
         'engine_key': 'audio.tts.engine',
@@ -67,6 +83,8 @@ PURPOSE_SPECS: dict[str, dict] = {
     IMAGE: {
         'prefix': 'image_generation',
         'model_key': 'model',
+        'model_config_key': 'image_generation.model',
+        'connection_id_key': 'image_generation.provider_connection_id',
         'label': '生图',
         'media_purpose': IMAGE,
         'engine_key': 'image_generation.engine',
@@ -76,6 +94,8 @@ PURPOSE_SPECS: dict[str, dict] = {
     REALTIME: {
         'prefix': 'audio.realtime',
         'model_key': 'MODEL',
+        'model_config_key': 'audio.realtime.MODEL',
+        'connection_id_key': 'audio.realtime.provider_connection_id',
         'label': '实时语音',
         'media_purpose': None,
         'engine_key': None,
@@ -83,6 +103,10 @@ PURPOSE_SPECS: dict[str, dict] = {
         'secret_key': 'audio.realtime.openai.api_key',
     },
 }
+
+# Purposes that serve the whole instance; their assigned model is usable by any
+# user holding the feature permission, without a per-user AccessGrant.
+INSTANCE_MEDIA_PURPOSES = frozenset({EMBEDDING, TRANSCRIPTION, SPEECH, IMAGE})
 
 # Every media path an adapter may append. Used to recognise a stored URL that is
 # really a full endpoint, so the relative path is never appended a second time.
@@ -101,6 +125,14 @@ def purpose_spec(purpose: str) -> dict:
     if spec is None:
         raise HTTPException(400, 'Unsupported media purpose')
     return spec
+
+
+def _model_key(spec: dict) -> str:
+    return spec.get('model_config_key') or f"{spec['prefix']}.{spec['model_key']}"
+
+
+def _connection_key(spec: dict) -> str:
+    return spec.get('connection_id_key') or f"{spec['prefix']}.provider_connection_id"
 
 
 def is_assignable(purpose: str) -> bool:
@@ -141,7 +173,7 @@ async def legacy_values(purpose: str) -> dict:
         'engine': (engine or '') if isinstance(engine, str) else '',
         'url': (await _read(spec['url_key'])) or '',
         'has_api_key': bool(await _read(spec['secret_key'])),
-        'model': (await _read(f"{spec['prefix']}.{spec['model_key']}")) or '',
+        'model': (await _read(_model_key(spec))) or '',
         # Realtime has no engine key: the feature flag is its on/off switch.
         'enabled': bool(await Config.get('audio.realtime.enabled')) if engine_key is None else True,
     }
@@ -167,8 +199,11 @@ def legacy_state(purpose: str, values: dict) -> dict:
 
 def _mode(purpose: str, values: dict) -> str:
     connection_id = values.get('connection_id') or ''
-    if values['engine'] == 'provider' and connection_id:
-        return 'provider'
+    if values['engine'] == 'provider':
+        # Provider mode never falls back to the legacy block: a half-assigned
+        # provider block is reported as unconfigured instead of silently
+        # calling the old address.
+        return 'provider' if connection_id else 'unconfigured'
     if purpose == REALTIME:
         # `audio.realtime` ships a default base URL, so a non-empty URL says
         # nothing about whether the feature is on. The flag decides.
@@ -185,10 +220,15 @@ async def read_assignment(purpose: str) -> dict:
     spec = purpose_spec(purpose)
     prefix = spec['prefix']
     values = await legacy_values(purpose)
-    values['connection_id'] = await Config.get(f'{prefix}.provider_connection_id') or ''
+    values['connection_id'] = await Config.get(_connection_key(spec)) or ''
     values['fingerprint'] = await Config.get(f'{prefix}._assignment_fingerprint') or ''
     values['previous'] = await Config.get(f'{prefix}._previous')
     return values
+
+
+async def assignment_mode(purpose: str) -> str:
+    """Public read of one purpose's mode: provider / legacy / unconfigured."""
+    return _mode(purpose, await read_assignment(purpose))
 
 
 def adapter_for(purpose: str, model_metadata: dict | None) -> str | None:
@@ -293,19 +333,16 @@ async def _resolve_stored_assignment(purpose: str, values: dict):
     "the assigned model disappeared" instead of handing the administrator a 404
     with no context.
     """
-    from open_webui.utils.providers import _provider_db_scope, resolve_media_model
+    from open_webui.utils.providers import resolve_instance_media, stable_model_id
 
     connection_id = values.get('connection_id') or ''
     model_id = values.get('model') or ''
     if not connection_id or not model_id:
         return None, None
     try:
-        async with _provider_db_scope(None) as db:
-            connection = await db.get(ProviderConnection, connection_id)
-        if connection is None or not connection.is_active:
-            return None, None
-        resolved = await resolve_media_model(
-            model_id, _system_owner(), purpose_spec(purpose)['media_purpose'], allow_disabled=True
+        stable = model_id if model_id.startswith('provider:') else stable_model_id(connection_id, model_id)
+        resolved = await resolve_instance_media(
+            stable, purpose_spec(purpose)['media_purpose'], allow_disabled=True
         )
         return resolved.connection, resolved.model_metadata
     except Exception:
@@ -401,7 +438,7 @@ async def assignment_candidates(purpose: str, db: AsyncSession) -> list[dict]:
 
 async def apply_assignment(purpose: str, connection_id: str, model_id: str, user, db: AsyncSession) -> dict:
     """Contract §4.2: validate, then write the assignment."""
-    from open_webui.utils.providers import connection_models, resolve_media_model, stable_model_id
+    from open_webui.utils.providers import connection_models, resolve_instance_media, stable_model_id
 
     spec = purpose_spec(purpose)
     if not is_assignable(purpose):
@@ -448,7 +485,9 @@ async def apply_assignment(purpose: str, connection_id: str, model_id: str, user
     ):
         raise HTTPException(400, ASSIGNMENT_ERROR_MODEL)
 
-    await resolve_media_model(stable, user, media_purpose)  # raises on any access problem
+    # Instance purposes skip per-user grants, but keep every structural rule:
+    # shared, active, enabled, API-key, whitelisted and declaring the purpose.
+    await resolve_instance_media(stable, media_purpose)
 
     prefix = spec['prefix']
     fingerprint = hashlib.sha256(
@@ -465,11 +504,12 @@ async def apply_assignment(purpose: str, connection_id: str, model_id: str, user
         'provider_connection_id': current['connection_id'],
         'model': current['model'],
     }
+    engine_update = {spec['engine_key']: 'provider'} if spec.get('engine_key') else {}
     await Config.upsert(
         {
-            f'{prefix}.engine': 'provider',
-            f'{prefix}.provider_connection_id': connection_id,
-            f'{prefix}.{spec["model_key"]}': stable,
+            **engine_update,
+            _connection_key(spec): connection_id,
+            _model_key(spec): stable,
             f'{prefix}._assignment_fingerprint': fingerprint,
             f'{prefix}._previous': previous,
         },
@@ -489,13 +529,13 @@ async def revert_assignment(purpose: str, db: AsyncSession) -> dict:
 
     prefix = spec['prefix']
     updates = {
-        f'{prefix}.provider_connection_id': previous.get('provider_connection_id') or '',
-        f'{prefix}.{spec["model_key"]}': previous.get('model') or '',
+        _connection_key(spec): previous.get('provider_connection_id') or '',
+        _model_key(spec): previous.get('model') or '',
         f'{prefix}._assignment_fingerprint': '',
         f'{prefix}._previous': None,
     }
     if spec['engine_key']:
-        updates[f'{prefix}.engine'] = previous.get('engine') or ''
+        updates[spec['engine_key']] = previous.get('engine') or ''
     await Config.upsert(updates, db=db)
     await db.commit()
     return await assignment_state(purpose, db)
@@ -511,16 +551,72 @@ class MediaTarget:
     model: str
     upstream_model: str | None
     connection_id: str | None
+    api_key: str = ''
+    connection: object | None = None
+    resolved: object | None = None
 
 
-async def resolve_media_target(purpose: str, user, resolved=None) -> MediaTarget:
+def _service_origin(endpoint: str) -> str:
+    """The scheme://host origin of an explicit endpoint (for probe matching)."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(endpoint or '')
+    if not parts.scheme or not parts.netloc:
+        return ''
+    return f'{parts.scheme}://{parts.netloc}'
+
+
+async def assigned_model_ref(purpose: str) -> str:
+    """The stable model reference the instance assignment currently points at."""
+    values = await read_assignment(purpose)
+    if _mode(purpose, values) != 'provider':
+        return ''
+    model = values.get('model') or ''
+    if not model:
+        return ''
+    if model.startswith('provider:'):
+        return model
+    from open_webui.utils.providers import stable_model_id
+
+    return stable_model_id(values['connection_id'], model)
+
+
+async def is_assigned_instance_ref(purpose: str, model_ref: str) -> bool:
+    """Whether a model reference is the instance default of this purpose."""
+    return bool(model_ref) and model_ref == await assigned_model_ref(purpose)
+
+
+async def resolve_transcription_reference(model_ref: str, user):
+    """Resolve an explicit transcription model reference.
+
+    The instance default (the assigned connection + model) is usable without a
+    per-user AccessGrant; any other reference keeps the per-user grant rule.
+    """
+    from open_webui.utils.providers import resolve_instance_media, resolve_media_model
+
+    if await is_assigned_instance_ref(TRANSCRIPTION, model_ref):
+        return await resolve_instance_media(model_ref, TRANSCRIPTION)
+    if await is_assigned_instance_ref(EMBEDDING, model_ref):
+        return await resolve_instance_media(model_ref, EMBEDDING)
+    return await resolve_media_model(model_ref, user, TRANSCRIPTION)
+
+
+async def resolve_media_target(purpose: str, user=None, resolved=None) -> MediaTarget:
     """The single place a media call asks "where does this go?".
 
-    `resolved` lets a caller that already resolved the model (the image path
-    does, to read `model_metadata`) pass it in instead of resolving twice.
+    `resolved` lets a caller that already resolved the model (an explicit model
+    selection, or the image path reading `model_metadata`) pass it in instead
+    of resolving twice. Instance purposes skip per-user AccessGrants; their
+    connection must be shared, active, enabled, API-key based and whitelist the
+    model for this purpose.
     """
     from open_webui.utils.provider_media import resolve_service
-    from open_webui.utils.providers import resolve_configured_media
+    from open_webui.utils.providers import (
+        decrypt_credential,
+        resolve_configured_media,
+        resolve_instance_media,
+        stable_model_id,
+    )
 
     spec = purpose_spec(purpose)
     media_purpose = spec['media_purpose']
@@ -530,23 +626,36 @@ async def resolve_media_target(purpose: str, user, resolved=None) -> MediaTarget
     values = await read_assignment(purpose)
     mode = _mode(purpose, values)
 
-    if mode == 'provider':
-        resolved = resolved or await resolve_configured_media(
-            values['connection_id'], values['model'], user, media_purpose
-        )
+    if resolved is not None or mode == 'provider':
+        if resolved is None:
+            model_value = values.get('model') or ''
+            stable = (
+                model_value
+                if model_value.startswith('provider:')
+                else stable_model_id(values['connection_id'], model_value)
+            )
+            if purpose in INSTANCE_MEDIA_PURPOSES:
+                resolved = await resolve_instance_media(stable, media_purpose)
+            else:
+                resolved = await resolve_configured_media(values['connection_id'], stable, user, media_purpose)
         adapter = adapter_for(purpose, resolved.model_metadata)
         if not adapter:
             raise HTTPException(400, ASSIGNMENT_ERROR_MODEL)
         service = resolve_service(resolved.connection, media_purpose, adapter)
+        connection_id = resolved.connection.id
+        stable = stable_model_id(connection_id, resolved.upstream_model_id)
         return MediaTarget(
             purpose=purpose,
             mode='provider',
             adapter=service.adapter,
-            base_url=service.base_url,
+            base_url=service.base_url or _service_origin(service.endpoint),
             endpoint=service.endpoint,
-            model=values['model'],
+            model=stable,
             upstream_model=resolved.upstream_model_id,
-            connection_id=values['connection_id'],
+            connection_id=connection_id,
+            api_key=decrypt_credential(resolved.connection.credential) or '',
+            connection=resolved.connection,
+            resolved=resolved,
         )
 
     if mode == 'legacy':
@@ -560,6 +669,7 @@ async def resolve_media_target(purpose: str, user, resolved=None) -> MediaTarget
             model=values['model'],
             upstream_model=values['model'] or None,
             connection_id=None,
+            api_key=await Config.get(spec['secret_key']) or '',
         )
 
     raise HTTPException(400, ASSIGNMENT_ERROR_NOT_CONFIGURED)

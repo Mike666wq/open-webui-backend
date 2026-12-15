@@ -12,10 +12,14 @@ from open_webui.utils.provider_registry import (
 
 ADAPTERS = {
     'chat': {'openai-chat', 'responses'},
+    'embedding': {'openai-embedding'},
     'transcription': {'openai-transcription', 'minimax-transcription'},
     'speech': {'openai-speech', 'minimax-speech'},
     'image': {'openai-image', 'siliconflow-image', 'minimax-image'},
 }
+# Purposes that serve the whole instance: assigned once by an administrator and
+# available to every user holding the feature permission. Chat stays per-user.
+INSTANCE_PURPOSES = frozenset({'embedding', 'transcription', 'speech', 'image'})
 DEFAULT_ADAPTER = {key: sorted(value)[0] for key, value in ADAPTERS.items()}
 MODEL_CAPABILITY_KEYS = frozenset({'vision', 'file_upload', 'web_search', 'file_context'})
 
@@ -68,6 +72,7 @@ def resolve_model_capabilities(connection, model_row, vendor_record) -> dict[str
 # appends its own path exactly once to a base URL; a complete endpoint is used
 # verbatim. Nothing may guess a path from the shape of a URL.
 ADAPTER_PATHS = {
+    'openai-embedding': '/embeddings',
     'openai-transcription': '/audio/transcriptions',
     'openai-speech': '/audio/speech',
     'openai-image': '/images/generations',
@@ -280,6 +285,8 @@ def normalize_model(connection, model):
             'speech-to-text': 'transcription',
             'text-to-speech': 'speech',
             'text-to-image': 'image',
+            'embedding': 'embedding',
+            'text-embedding': 'embedding',
         }
         if isinstance(capability, str) and capability in aliases:
             use = aliases[capability]

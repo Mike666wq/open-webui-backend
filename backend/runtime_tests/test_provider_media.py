@@ -238,12 +238,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(audio, 'resolve_media_model', new=AsyncMock(return_value=resolved)),
-            patch.object(
-                audio,
-                'get_media_api_connection',
-                new=AsyncMock(return_value=(self.connection, 'saved-key')),
-            ),
+            patch.object(providers, 'resolve_media_model', new=AsyncMock(return_value=resolved)),
             patch.object(audio, 'media_http_session', side_effect=lambda c: fake_session(session)),
             patch.object(audio.aiohttp, 'FormData', CapturingFormData),
             patch.object(audio, 'ENABLE_FORWARD_USER_INFO_HEADERS', False),
@@ -319,6 +314,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             'audio.tts.model': 'tts-test',
             'audio.tts.voice': 'alloy',
             'audio.tts.provider_connection_id': 'saved',
+            'audio.stt.engine': 'provider',
             'audio.stt.model': 'stt-test',
             'audio.stt.provider_connection_id': 'saved',
         }
@@ -334,10 +330,18 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             json=AsyncMock(return_value={'text': 'hello'}),
         )
         session = SimpleNamespace(post=AsyncMock(return_value=response))
+        transcribe_resolved = SimpleNamespace(
+            connection=self.connection,
+            upstream_model_id='stt-test',
+            model_metadata={'uses': {'transcription': 'openai-transcription'}},
+        )
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(audio.Config, 'get', new=get_config),
             patch.object(audio, 'get_media_api_connection', new=AsyncMock(return_value=(self.connection, 'saved-key'))),
+            patch.object(
+                providers, 'resolve_instance_media', new=AsyncMock(return_value=transcribe_resolved)
+            ),
             patch.object(audio, 'media_http_session', side_effect=lambda c: fake_session(session)),
             patch.object(audio, 'ENABLE_FORWARD_USER_INFO_HEADERS', False),
             patch.object(audio, 'USE_SLIM', True),
@@ -362,7 +366,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(session.post.await_args.kwargs['allow_redirects'])
             self.assertNotIn('saved-key', (path / 'speech.json').read_text())
             with patch.object(
-                audio, 'get_media_api_connection', new=AsyncMock(side_effect=HTTPException(404, 'revoked'))
+                providers,
+                'resolve_instance_media',
+                new=AsyncMock(side_effect=HTTPException(404, 'revoked')),
             ):
                 with self.assertRaises(HTTPException) as revoked:
                     await audio._transcribe_openai(

@@ -49,6 +49,7 @@ RUNTIME_MODULES: tuple[str, ...] = (
     'test_recycle_knowledge_file_purge',
     'test_recycle_task_retry',
     'test_service_dispatch',
+    'test_unified_model_connections',
 )
 
 

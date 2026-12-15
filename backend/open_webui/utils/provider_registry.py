@@ -49,11 +49,12 @@ UNSUPPORTED_REASON = '该提供商类型尚未实装，请改用 OpenAI 兼容�
 SERVICE_CONTRACT_VERSION = 1
 
 PURPOSE_CHAT = 'chat'
+PURPOSE_EMBEDDING = 'embedding'
 PURPOSE_TRANSCRIPTION = 'transcription'
 PURPOSE_SPEECH = 'speech'
 PURPOSE_IMAGE = 'image'
 
-PURPOSES = (PURPOSE_CHAT, PURPOSE_TRANSCRIPTION, PURPOSE_SPEECH, PURPOSE_IMAGE)
+PURPOSES = (PURPOSE_CHAT, PURPOSE_EMBEDDING, PURPOSE_TRANSCRIPTION, PURPOSE_SPEECH, PURPOSE_IMAGE)
 
 # Which operations one adapter can serve.
 #
@@ -137,6 +138,14 @@ def _unsupported_service(reason: str) -> dict:
 _OPENAI_CHAT = _service(
     adapters=('openai-chat', 'responses'),
     endpoint={'kind': 'base_url', 'url': 'https://api.openai.com/v1'},
+)
+# Embedding model names are vendor-specific and many catalogs do not list them,
+# so the administrator adds the whitelist entry by hand (discovery: manual).
+_EMBEDDING = _service(
+    adapters=('openai-embedding',),
+    discovery=DISCOVERY_MANUAL,
+    endpoint={'kind': 'base_url', 'url': ''},
+    notes='POST /embeddings（OpenAI 兼容）；模型名手工添加。',
 )
 _OPENAI_TRANSCRIPTION = _service(
     adapters=('openai-transcription',),
@@ -253,6 +262,7 @@ TEMPLATES = [
         'supported': True,
         'services': {
             'chat': _OPENAI_CHAT,
+            'embedding': _EMBEDDING,
             'transcription': _OPENAI_TRANSCRIPTION,
             'speech': _OPENAI_SPEECH,
             'image': _OPENAI_IMAGE,
@@ -330,6 +340,7 @@ TEMPLATES = [
                 adapters=('openai-chat',),
                 endpoint={'kind': 'base_url', 'url': 'https://api.siliconflow.cn/v1'},
             ),
+            'embedding': _EMBEDDING,
             'transcription': _service(
                 adapters=('openai-transcription',),
                 endpoint={'kind': 'base_url', 'url': 'https://api.siliconflow.cn/v1'},
@@ -394,6 +405,7 @@ TEMPLATES = [
         'supported': True,
         'services': {
             'chat': _service(adapters=('openai-chat',)),
+            'embedding': _EMBEDDING,
             'transcription': _service(adapters=('openai-transcription',)),
             'speech': _service(adapters=('openai-speech',)),
             'image': _service(adapters=('openai-image',)),
@@ -410,6 +422,7 @@ TEMPLATES = [
         'supported': True,
         'services': {
             'chat': _service(adapters=('openai-chat',)),
+            'embedding': _EMBEDDING,
             'transcription': _service(adapters=('openai-transcription',)),
             'speech': _service(adapters=('openai-speech',)),
             'image': _service(adapters=('openai-image',)),
@@ -426,6 +439,7 @@ TEMPLATES = [
         'supported': True,
         'services': {
             'chat': _service(adapters=('openai-chat',)),
+            'embedding': _EMBEDDING,
             'transcription': _service(adapters=('openai-transcription',)),
             'speech': _service(adapters=('openai-speech',)),
             'image': _service(adapters=('openai-image',)),
@@ -445,6 +459,7 @@ TEMPLATES = [
                 adapters=('openai-chat',),
                 endpoint={'kind': 'base_url', 'url': 'https://aihubmix.com/v1'},
             ),
+            'embedding': _EMBEDDING,
             'transcription': _service(adapters=('openai-transcription',)),
             'speech': _service(adapters=('openai-speech',)),
             'image': _service(adapters=('openai-image',)),
@@ -464,6 +479,7 @@ TEMPLATES = [
                 adapters=('openai-chat',),
                 endpoint={'kind': 'base_url', 'url': 'https://www.dmxapi.com/v1'},
             ),
+            'embedding': _EMBEDDING,
             'transcription': _service(adapters=('openai-transcription',)),
             'speech': _service(adapters=('openai-speech',)),
             'image': _service(adapters=('openai-image',)),

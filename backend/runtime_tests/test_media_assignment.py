@@ -30,6 +30,7 @@ from open_webui.utils.media_assignment import (
     ASSIGNMENT_ERROR_NOT_CONFIGURED,
     ASSIGNMENT_ERROR_PRIVATE,
     MIGRATION_RETIRED,
+    EMBEDDING,
     TRANSCRIPTION,
     IMAGE,
     SPEECH,
@@ -236,10 +237,10 @@ class SecretRedactionTests(unittest.IsolatedAsyncioTestCase):
 class MediaAssignmentEndpointTests(AssignmentHarness):
     """The HTTP contract the settings screen consumes."""
 
-    async def test_assignment_view_lists_four_purposes_in_order(self):
+    async def test_assignment_view_lists_five_purposes_in_order(self):
         payload = await self._call('GET', '/api/v1/providers/media-assignment')
         purposes = [item['purpose'] for item in payload['purposes']]
-        self.assertEqual(purposes, [TRANSCRIPTION, SPEECH, IMAGE, 'realtime'])
+        self.assertEqual(purposes, [EMBEDDING, TRANSCRIPTION, SPEECH, IMAGE, 'realtime'])
         for item in payload['purposes']:
             self.assertIn('mode', item)
             self.assertIn('legacy', item)

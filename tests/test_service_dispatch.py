@@ -69,6 +69,15 @@ class ServiceDispatchBase(unittest.IsolatedAsyncioTestCase):
                 service_dispatch.MCP_TOKEN_KEY: 'test-hub-token',
                 service_dispatch.REGISTRY_KEY: service_dispatch.default_services(),
                 service_dispatch.START_TIMEOUT_KEY: 90,
+                # Legacy fallback endpoints (the registry itself stores no URL).
+                'rag.embedding_engine': 'openai',
+                'rag.embedding_model': 'text-embedding-test',
+                'rag.openai.api_base_url': EMBEDDING_URL,
+                'rag.openai.api_key': 'sk-embed-legacy-1234',
+                'audio.stt.engine': 'openai',
+                'audio.stt.model': 'qwen3-asr-1.7b',
+                'audio.stt.openai.api_base_url': ASR_URL,
+                'audio.stt.openai.api_key': 'sk-asr-legacy-5678',
             }
         )
         service_dispatch.invalidate_cache()
@@ -163,7 +172,7 @@ class ServiceApiTests(ServiceDispatchBase):
         self.assertIn('鉴权失败', body['mcp']['error'])
         self.assertIsNone(body['services'][0]['status'])
 
-    async def test_service_config_writes_back_and_masks_secrets(self):
+    async def test_service_config_saves_lifecycle_only_and_never_writes_back(self):
         self.sign_in(ADMIN)
         calls = []
 
@@ -175,34 +184,42 @@ class ServiceApiTests(ServiceDispatchBase):
             response = await self.client.put(
                 '/api/v1/services/embedding/config',
                 json={
-                    'base_url': EMBEDDING_URL + '/',
-                    'api_key': 'sk-embed-secret-1234',
-                    'model': 'text-embedding-test',
+                    'base_url': 'http://submitted-host:1/v1/',
+                    'api_key': 'sk-submitted-secret-9999',
+                    'model': 'submitted-model',
                     'idle_seconds': 1800,
                 },
             )
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body['service']['base_url'], EMBEDDING_URL)
-        self.assertTrue(body['service']['api_key_configured'])
-        self.assertEqual(body['service']['api_key_masked'], '****1234')
-        self.assertNotIn('sk-embed-secret-1234', response.text)
-        self.assertIn('rag.openai.api_base_url', body['applied'])
+        service = body['service']
+        # Read-only fields are the resolved legacy values, not the submitted ones.
+        self.assertEqual(service['base_url'], EMBEDDING_URL)
+        self.assertEqual(service['model'], 'text-embedding-test')
+        self.assertEqual(service['provided_by']['source'], 'legacy')
+        self.assertTrue(service['api_key_configured'])
+        self.assertEqual(service['api_key_masked'], '****1234')
+        self.assertNotIn('sk-submitted-secret-9999', response.text)
+        self.assertEqual(body['applied'], {})
         self.assertEqual(body['mcp_sync']['applied'], True)
-
-        self.assertEqual(await Config.get('rag.openai.api_base_url'), EMBEDDING_URL)
-        self.assertEqual(await Config.get('rag.openai.api_key'), 'sk-embed-secret-1234')
-        self.assertEqual(await Config.get('rag.embedding_model'), 'text-embedding-test')
-        self.assertEqual(await Config.get('rag.embedding_engine'), 'openai')
         self.assertEqual(calls, [('model_configure', {'model': 'embedding', 'idle_seconds': 1800})])
 
-        # Re-saving without api_key keeps the stored secret and does not rewrite the key config.
-        with patch.object(service_dispatch.MCPHub, 'call_tool', fake_call):
-            again = await self.client.put('/api/v1/services/embedding/config', json={'model': 'text-embedding-test-2'})
-        self.assertEqual(again.status_code, 200)
-        self.assertTrue(again.json()['service']['api_key_configured'])
-        self.assertEqual(await Config.get('rag.openai.api_key'), 'sk-embed-secret-1234')
-        self.assertEqual(await Config.get('rag.embedding_model'), 'text-embedding-test-2')
+        # The registry stores lifecycle fields only.
+        registry = await Config.get(service_dispatch.REGISTRY_KEY)
+        entry = next(item for item in registry if item['id'] == 'embedding')
+        self.assertEqual(
+            set(entry), {'id', 'name', 'kind', 'mcp_model', 'idle_seconds', 'auto_start'}
+        )
+        self.assertEqual(entry['idle_seconds'], 1800)
+        self.assertNotIn('legacy-embed', str(registry))
+        self.assertNotIn('sk-submitted-secret-9999', str(registry))
+
+        # rag.* is never written back by saving a service card.
+        self.assertEqual(await Config.get('rag.openai.api_base_url'), EMBEDDING_URL)
+        self.assertEqual(await Config.get('rag.openai.api_key'), 'sk-embed-legacy-1234')
+        self.assertEqual(await Config.get('rag.embedding_model'), 'text-embedding-test')
+        self.assertEqual(await Config.get('rag.embedding_engine'), 'openai')
+        self.assertIsNone(await Config.get('rag.embedding_provider_connection_id') or None)
 
     async def test_bulk_config_updates_mcp_and_asr_without_leaking_token(self):
         self.sign_in(ADMIN)
@@ -216,7 +233,7 @@ class ServiceApiTests(ServiceDispatchBase):
                 json={
                     'mcp': {'url': 'http://192.168.31.60:3425/mcp/magpie/hub', 'token': 'super-secret-token-9876'},
                     'services': [
-                        {'id': 'asr', 'base_url': ASR_URL, 'model': 'qwen3-asr-1.7b'},
+                        {'id': 'asr', 'base_url': 'http://submitted-asr:2/v1', 'model': 'submitted-asr-model'},
                     ],
                 },
             )
@@ -226,7 +243,9 @@ class ServiceApiTests(ServiceDispatchBase):
         self.assertNotIn('super-secret-token-9876', response.text)
         asr = next(item for item in body['services'] if item['id'] == 'asr')
         self.assertEqual(asr['model'], 'qwen3-asr-1.7b')
-        self.assertIn('audio.stt.openai.api_base_url', body['applied']['asr'])
+        self.assertEqual(asr['base_url'], ASR_URL)
+        self.assertEqual(asr['provided_by']['source'], 'legacy')
+        self.assertEqual(body['applied'], {})
         self.assertEqual(await Config.get('audio.stt.openai.api_base_url'), ASR_URL)
         self.assertEqual(await Config.get('audio.stt.model'), 'qwen3-asr-1.7b')
         self.assertEqual(await Config.get('audio.stt.engine'), 'openai')
@@ -236,14 +255,73 @@ class ServiceApiTests(ServiceDispatchBase):
         self.assertEqual(config_response.status_code, 200)
         self.assertNotIn('super-secret-token', config_response.text)
 
+    async def test_legacy_registry_is_read_then_rewritten_as_v2(self):
+        self.sign_in(ADMIN)
+        await Config.upsert(
+            {
+                service_dispatch.REGISTRY_KEY: [
+                    {
+                        'id': 'embedding',
+                        'kind': 'embedding',
+                        'base_url': 'http://legacy-embed:9999/v1/',
+                        'api_key': 'legacy-embed-key-4321',
+                        'model': 'legacy-embed-model',
+                        'mcp_model': 'embedding',
+                        'idle_seconds': 3600,
+                        'auto_start': True,
+                    },
+                    {
+                        'id': 'asr',
+                        'kind': 'asr',
+                        'base_url': 'http://legacy-asr:8888/v1',
+                        'api_key': '',
+                        'model': 'legacy-asr-model',
+                        'mcp_model': 'asr',
+                        'idle_seconds': 180,
+                        'auto_start': True,
+                    },
+                ]
+            }
+        )
+        service_dispatch.invalidate_cache()
+        config_response = await self.client.get('/api/v1/services/config')
+        self.assertEqual(config_response.status_code, 200)
+        services = {item['id']: item for item in config_response.json()['services']}
+        self.assertEqual(services['embedding']['base_url'], 'http://legacy-embed:9999/v1')
+        self.assertEqual(services['embedding']['model'], 'legacy-embed-model')
+        self.assertTrue(services['embedding']['api_key_configured'])
+        self.assertEqual(services['embedding']['provided_by']['source'], 'legacy')
+
+        async def fake_call(self, base_name, arguments, *, timeout=10.0):
+            return {'state': 'ready', 'loaded': True}
+
+        with patch.object(service_dispatch.MCPHub, 'call_tool', fake_call):
+            saved = await self.client.put('/api/v1/services/embedding/config', json={'idle_seconds': 120})
+        self.assertEqual(saved.status_code, 200)
+        registry = await Config.get(service_dispatch.REGISTRY_KEY)
+        for entry in registry:
+            self.assertNotIn('base_url', entry)
+            self.assertNotIn('api_key', entry)
+            self.assertNotIn('model', entry)
+        # Without the legacy registry URL the old rag.* key is the fallback.
+        refreshed = await self.client.get('/api/v1/services/config')
+        services = {item['id']: item for item in refreshed.json()['services']}
+        self.assertEqual(services['embedding']['base_url'], EMBEDDING_URL)
+        self.assertEqual(services['embedding']['model'], 'text-embedding-test')
+
     async def test_config_validation_rejects_bad_values(self):
         self.sign_in(ADMIN)
-        bad = await self.client.put('/api/v1/services/asr/config', json={'base_url': 'ftp://bad'})
-        self.assertEqual(bad.status_code, 400)
+        # base_url is no longer a writable registry field: it is ignored.
+        ignored = await self.client.put('/api/v1/services/asr/config', json={'base_url': 'ftp://bad'})
+        self.assertEqual(ignored.status_code, 200)
+        registry = await Config.get(service_dispatch.REGISTRY_KEY)
+        self.assertFalse(any('base_url' in item for item in registry))
         bad_idle = await self.client.put('/api/v1/services/asr/config', json={'idle_seconds': 10})
         self.assertEqual(bad_idle.status_code, 400)
-        unknown = await self.client.put('/api/v1/services/nope/config', json={'model': 'x'})
+        unknown = await self.client.put('/api/v1/services/nope/config', json={'mcp_model': 'x'})
         self.assertEqual(unknown.status_code, 404)
+        bad_mcp = await self.client.put('/api/v1/services/config', json={'mcp': {'url': 'ftp://bad'}})
+        self.assertEqual(bad_mcp.status_code, 400)
 
     async def test_manual_actions_map_to_mcp_tools(self):
         self.sign_in(ADMIN)

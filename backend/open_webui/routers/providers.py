@@ -17,8 +17,9 @@ from open_webui.models.provider_connections import (
     new_provider_connection,
 )
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.provider_capabilities import ADAPTERS, provider_family, validate_model_uses
+from open_webui.utils.provider_capabilities import ADAPTERS, INSTANCE_PURPOSES, provider_family, validate_model_uses
 from open_webui.utils.media_assignment import (
+    EMBEDDING,
     MIGRATION_RETIRED,
     PURPOSE_ORDER,
     apply_assignment,
@@ -60,6 +61,7 @@ from open_webui.utils.providers import (
     discover_connection_models,
     encrypt_credential,
     initialize_model_catalog,
+    instance_purpose_connection_ok,
     legacy_model_access,
     public_connection,
     refresh_connection_catalog,
@@ -375,6 +377,11 @@ def _draft_check_services(services, manual_purposes, model_ids):
             if entry['discovery'] == 'remote':
                 catalog_purposes.append(purpose)
             continue
+        if entry['discovery'] == 'manual' and purpose not in manual_purposes and not model_ids:
+            # Manual services (embedding) are only probed when the wizard
+            # actually selects one; the default template must not call an
+            # endpoint the administrator never asked for.
+            continue
         if not chat_enabled:
             reachability_purposes[purpose] = entry
         elif entry['discovery'] == 'preset':
@@ -674,29 +681,57 @@ async def get_visible_models(
         for connection in (
             await db.scalars(select(ProviderConnection).where(ProviderConnection.is_active.is_(True)))
         ).all():
-            if await can_access_connection(connection, user, db):
-                try:
-                    connection_models = await visible_connection_models(connection, user, db)
-                except HTTPException as exc:
-                    # One unavailable catalog must not hide other authorized models.
-                    errors.append(
-                        {
-                            'connection_id': connection.id,
-                            'connection_name': connection.name,
-                            'status': exc.status_code,
-                        }
-                    )
-                    continue
-                models.extend(
-                    {**m, 'connection_name': connection.name}
-                    for m in connection_models
-                    if (purpose == 'all' or (m.get('enabled', True) and purpose in m.get('uses', {})))
-                    and service_enabled(connection, purpose)
-                    and (
-                        operation is None
-                        or operation in (ADAPTER_OPERATIONS.get(m.get('uses', {}).get(purpose), ()) or ())
-                    )
+            accessible = await can_access_connection(connection, user, db)
+            # Instance purposes (embedding / transcription / speech / image) are
+            # configured once by an administrator; per-user AccessGrants are not
+            # required. Chat stays on the original per-user rule.
+            instance_ok = (
+                any(instance_purpose_connection_ok(connection, item) for item in INSTANCE_PURPOSES)
+                if purpose == 'all'
+                else instance_purpose_connection_ok(connection, purpose)
+            )
+            if not accessible and not instance_ok:
+                continue
+            try:
+                # An instance user without a grant reads the curated whitelist
+                # directly instead of starting a per-user catalog refresh.
+                available_models = (
+                    await visible_connection_models(connection, user, db)
+                    if accessible
+                    else await connection_models(connection, db)
                 )
+            except HTTPException as exc:
+                # One unavailable catalog must not hide other authorized models.
+                errors.append(
+                    {
+                        'connection_id': connection.id,
+                        'connection_name': connection.name,
+                        'status': exc.status_code,
+                    }
+                )
+                continue
+
+            def allowed(model: dict, _accessible=accessible) -> bool:
+                uses = model.get('uses', {})
+                if purpose == 'all' and not _accessible:
+                    return any(
+                        model.get('enabled', True) and item in uses and service_enabled(connection, item)
+                        for item in INSTANCE_PURPOSES
+                    )
+                if not (
+                    (purpose == 'all' or (model.get('enabled', True) and purpose in uses))
+                    and service_enabled(connection, purpose)
+                ):
+                    return False
+                if operation is None:
+                    return True
+                return operation in (ADAPTER_OPERATIONS.get(uses.get(purpose), ()) or ())
+
+            models.extend(
+                {**m, 'connection_name': connection.name}
+                for m in available_models
+                if allowed(m)
+            )
     return {
         'object': 'list',
         'data': models,
@@ -1526,19 +1561,41 @@ class MediaAssignment(BaseModel):
 
 @router.put('/media-assignment/{purpose}')
 async def put_media_assignment(
+    request: Request,
     purpose: str,
     form: MediaAssignment,
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await apply_assignment(purpose, form.connection_id, form.model_id, user, db)
+    result = await apply_assignment(purpose, form.connection_id, form.model_id, user, db)
+    from open_webui.utils import service_dispatch
+
+    service_dispatch.invalidate_cache()
+    if purpose == EMBEDDING:
+        # The live embedding callable captures the resolved engine mode; rebuild
+        # it now so the assignment takes effect without a restart.
+        from open_webui.routers.services import rebuild_embedding_state
+
+        await rebuild_embedding_state(request)
+    return result
 
 
 @router.delete('/media-assignment/{purpose}')
 async def delete_media_assignment(
-    purpose: str, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
+    request: Request,
+    purpose: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
 ):
-    return await revert_assignment(purpose, db)
+    result = await revert_assignment(purpose, db)
+    from open_webui.utils import service_dispatch
+
+    service_dispatch.invalidate_cache()
+    if purpose == EMBEDDING:
+        from open_webui.routers.services import rebuild_embedding_state
+
+        await rebuild_embedding_state(request)
+    return result
 
 
 # The old migration guessed the target connection by comparing a full endpoint

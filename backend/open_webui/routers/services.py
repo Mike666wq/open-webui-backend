@@ -1,4 +1,10 @@
-"""Admin API for the service dispatch registry (embedding / ASR on-demand models)."""
+"""Admin API for the service dispatch registry (embedding / ASR on-demand models).
+
+The registry stores lifecycle fields only: id/name/kind/mcp_model/idle_seconds/
+auto_start. Endpoint, credential and model are resolved from the instance
+assignment (a provider connection) or, while a purpose is still on its old
+configuration, from rag.* / audio.stt.*. Saving a card never writes those keys.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +22,7 @@ router = APIRouter(dependencies=[Depends(get_admin_user)])
 EMBEDDING_CONFIG_KEYS = (
     'rag.embedding_engine',
     'rag.embedding_model',
+    'rag.embedding_provider_connection_id',
     'rag.openai.api_base_url',
     'rag.openai.api_key',
     'rag.embedding_batch_size',
@@ -32,9 +39,6 @@ class McpConfigForm(BaseModel):
 class ServiceConfigForm(BaseModel):
     id: str | None = None
     name: str | None = None
-    base_url: str | None = None
-    api_key: str | None = None
-    model: str | None = None
     mcp_model: str | None = None
     idle_seconds: int | None = None
     auto_start: bool | None = None
@@ -77,44 +81,45 @@ def validate_idle_seconds(value: int) -> int:
     return value
 
 
-def serialize_service(service: dict[str, Any]) -> dict[str, Any]:
+def serialize_service(service: dict[str, Any], endpoint_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    info = endpoint_info or {}
     return {
         'id': service['id'],
         'name': service['name'],
         'kind': service['kind'],
-        'base_url': service['base_url'],
-        'model': service['model'],
         'mcp_model': service['mcp_model'],
         'idle_seconds': service['idle_seconds'],
         'auto_start': service['auto_start'],
-        'api_key_configured': bool(service.get('api_key')),
-        'api_key_masked': service_dispatch.mask_secret(service.get('api_key')),
+        # Read-only, resolved from the instance assignment / legacy keys. The
+        # registry itself no longer stores any of these.
+        'base_url': info.get('base_url') or '',
+        'model': info.get('model') or '',
+        'api_key_configured': bool(info.get('api_key')),
+        'api_key_masked': service_dispatch.mask_secret(info.get('api_key')),
+        'provided_by': service_dispatch.public_provided_by(info),
+        'resolution_error': info.get('error'),
     }
 
 
 async def serialize_config() -> dict[str, Any]:
     config = await service_dispatch.load_dispatch_config(force=True)
+    endpoints = await service_dispatch.resolved_endpoints(config)
     return {
         'mcp': {
             'url': config['mcp_url'],
             'token_configured': bool(config['mcp_token']),
             'token_masked': service_dispatch.mask_secret(config['mcp_token']),
         },
-        'services': [serialize_service(item) for item in config['services']],
+        'services': [
+            serialize_service(item, endpoints.get(item['id'])) for item in config['services']
+        ],
     }
 
 
-def apply_service_form(current: dict[str, Any], form: ServiceConfigForm) -> tuple[dict[str, Any], bool]:
+def apply_service_form(current: dict[str, Any], form: ServiceConfigForm) -> dict[str, Any]:
     updated = dict(current)
     if form.name is not None and form.name.strip():
         updated['name'] = form.name.strip()[:100]
-    if form.base_url is not None:
-        updated['base_url'] = validate_url(form.base_url, allow_empty=True)
-    api_key_submitted = form.api_key is not None
-    if api_key_submitted:
-        updated['api_key'] = (form.api_key or '').strip()
-    if form.model is not None:
-        updated['model'] = form.model.strip()[:200]
     if form.mcp_model is not None:
         updated['mcp_model'] = validate_model_name(form.mcp_model)
     if form.idle_seconds is not None:
@@ -124,55 +129,25 @@ def apply_service_form(current: dict[str, Any], form: ServiceConfigForm) -> tupl
     # Never let the API rewrite the immutable identity/kind through the generic form.
     updated['id'] = current['id']
     updated['kind'] = current['kind']
-    return service_dispatch.sanitize_service(updated, current), api_key_submitted
-
-
-def build_open_webui_updates(service: dict[str, Any], *, api_key_submitted: bool) -> dict[str, Any]:
-    updates: dict[str, Any] = {}
-    if service['kind'] == 'embedding':
-        if service['base_url']:
-            updates['rag.openai.api_base_url'] = service['base_url']
-            updates['rag.embedding_engine'] = 'openai'
-        if api_key_submitted:
-            updates['rag.openai.api_key'] = service['api_key']
-        if service['model']:
-            updates['rag.embedding_model'] = service['model']
-    elif service['kind'] == 'asr':
-        if service['base_url']:
-            updates['audio.stt.openai.api_base_url'] = service['base_url']
-            updates['audio.stt.engine'] = 'openai'
-        if api_key_submitted:
-            updates['audio.stt.openai.api_key'] = service['api_key']
-        if service['model']:
-            updates['audio.stt.model'] = service['model']
-    return updates
+    return service_dispatch.sanitize_service(updated, current)
 
 
 async def rebuild_embedding_state(request: Request) -> None:
     values = await Config.get_many(*EMBEDDING_CONFIG_KEYS)
     from open_webui.retrieval.utils import get_embedding_function
 
+    engine = values.get('rag.embedding_engine') or 'openai'
     request.app.state.ef = None
     request.app.state.EMBEDDING_FUNCTION = get_embedding_function(
-        values.get('rag.embedding_engine') or 'openai',
+        engine,
         values.get('rag.embedding_model') or '',
         None,
-        values.get('rag.openai.api_base_url') or '',
-        values.get('rag.openai.api_key') or '',
+        '' if engine == 'provider' else (values.get('rag.openai.api_base_url') or ''),
+        '' if engine == 'provider' else (values.get('rag.openai.api_key') or ''),
         values.get('rag.embedding_batch_size') or 1,
         enable_async=values.get('rag.enable_async_embedding', True),
         concurrent_requests=values.get('rag.embedding_concurrent_requests') or 0,
     )
-
-
-async def write_back_open_webui(request: Request, service: dict[str, Any], *, api_key_submitted: bool) -> list[str]:
-    updates = build_open_webui_updates(service, api_key_submitted=api_key_submitted)
-    if not updates:
-        return []
-    await Config.upsert(updates)
-    if service['kind'] == 'embedding' and service['base_url']:
-        await rebuild_embedding_state(request)
-    return sorted(updates)
 
 
 @router.get('/status')
@@ -187,16 +162,16 @@ async def get_services_config():
 
 def merge_bulk_services(
     services: list[dict[str, Any]], forms: list[ServiceConfigForm]
-) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any], bool]]]:
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
     by_id = {item['id']: item for item in services}
-    changed: list[tuple[dict[str, Any], dict[str, Any], bool]] = []
+    changed: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for service_form in forms:
         service_id = (service_form.id or '').strip()
         current = by_id.get(service_id)
         if current is None:
             raise HTTPException(404, f'服务不存在：{service_id or "（缺少 id）"}')
-        updated, api_key_submitted = apply_service_form(current, service_form)
-        changed.append((current, updated, api_key_submitted))
+        updated = apply_service_form(current, service_form)
+        changed.append((current, updated))
         by_id[service_id] = updated
     return [by_id[item['id']] for item in services], changed
 
@@ -212,25 +187,22 @@ async def update_services_config(request: Request, form_data: ServicesConfigForm
         if form_data.mcp.token is not None:
             updates[service_dispatch.MCP_TOKEN_KEY] = form_data.mcp.token.strip()
 
-    applied: dict[str, list[str]] = {}
-    for current, updated, api_key_submitted in changed:
-        if updated != current:
-            keys = await write_back_open_webui(request, updated, api_key_submitted=api_key_submitted)
-            if keys:
-                applied[updated['id']] = keys
-
-    updates[service_dispatch.REGISTRY_KEY] = services
+    # Only lifecycle fields are persisted; the registry never writes back
+    # rag.* / audio.stt.* (that write-back used to undo a provider assignment).
+    updates[service_dispatch.REGISTRY_KEY] = [
+        service_dispatch.sanitize_service(item) for item in services
+    ]
     await Config.upsert(updates)
     service_dispatch.invalidate_cache()
 
     mcp_sync: list[dict[str, Any]] = []
-    for current, updated, _ in changed:
+    for current, updated in changed:
         if updated['idle_seconds'] != current['idle_seconds']:
             result = await service_dispatch.configure_model_idle(updated, updated['idle_seconds'])
             mcp_sync.append({'service_id': updated['id'], 'idle_seconds': updated['idle_seconds'], **result})
 
     payload = await serialize_config()
-    payload['applied'] = applied
+    payload['applied'] = {}
     payload['mcp_sync'] = mcp_sync
     return payload
 
@@ -242,17 +214,15 @@ async def update_service_config(request: Request, service_id: str, form_data: Se
     current = service_dispatch.find_service(config, service_id)
     if current is None:
         raise HTTPException(404, '服务不存在。')
-    updated, api_key_submitted = apply_service_form(current, form_data)
+    updated = apply_service_form(current, form_data)
     for index, item in enumerate(services):
         if item['id'] == service_id:
             services[index] = updated
             break
 
-    applied: list[str] = []
-    if updated != current:
-        applied = await write_back_open_webui(request, updated, api_key_submitted=api_key_submitted)
-
-    await Config.upsert({service_dispatch.REGISTRY_KEY: services})
+    await Config.upsert(
+        {service_dispatch.REGISTRY_KEY: [service_dispatch.sanitize_service(item) for item in services]}
+    )
     service_dispatch.invalidate_cache()
 
     mcp_sync = None
@@ -262,9 +232,10 @@ async def update_service_config(request: Request, service_id: str, form_data: Se
             'idle_seconds': updated['idle_seconds'],
             **(await service_dispatch.configure_model_idle(updated, updated['idle_seconds'])),
         }
+    endpoints = await service_dispatch.resolved_endpoints(await service_dispatch.load_dispatch_config())
     return {
-        'service': serialize_service(updated),
-        'applied': applied,
+        'service': serialize_service(updated, endpoints.get(updated['id'])),
+        'applied': {},
         'mcp_sync': mcp_sync,
     }
 

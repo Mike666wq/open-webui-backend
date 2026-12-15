@@ -929,6 +929,7 @@ async def agenerate_openai_batch_embeddings(
     key: str = '',
     prefix: str = None,
     user: UserModel = None,
+    endpoint: str | None = None,
 ) -> list[list[float]]:
     log.debug('agenerate_openai_batch_embeddings:model %s batch size: %s', model, len(texts))
     form_data = {'input': texts, 'model': model}
@@ -943,7 +944,7 @@ async def agenerate_openai_batch_embeddings(
         trust_env=True, timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT)
     ) as session:
         async with session.post(
-            f'{url}/embeddings',
+            endpoint or f'{url}/embeddings',
             headers=headers,
             json=form_data,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -1143,8 +1144,8 @@ def get_embedding_function(
             return await asyncio.to_thread(encode)
 
         return async_embedding_function
-    elif embedding_engine in ['ollama', 'openai', 'azure_openai']:
-        embedding_function = lambda query, prefix=None, user=None: generate_embeddings(
+    elif embedding_engine in ['ollama', 'openai', 'azure_openai', 'provider']:
+        embedding_function = lambda query, prefix=None, user=None, target=None: generate_embeddings(
             engine=embedding_engine,
             model=embedding_model,
             text=query,
@@ -1153,9 +1154,17 @@ def get_embedding_function(
             key=key,
             user=user,
             azure_api_version=azure_api_version,
+            target=target,
         )
 
         async def async_embedding_function(query, prefix=None, user=None):
+            target = None
+            if embedding_engine == 'provider':
+                # Resolve once per call so every batch of one request uses the
+                # same connection, endpoint and model.
+                from open_webui.utils.media_assignment import EMBEDDING, resolve_media_target
+
+                target = await resolve_media_target(EMBEDDING, None)
             if isinstance(query, list):
                 # Create batches
                 batches = [query[i : i + embedding_batch_size] for i in range(0, len(query), embedding_batch_size)]
@@ -1169,17 +1178,19 @@ def get_embedding_function(
 
                         async def generate_batch_with_semaphore(batch):
                             async with semaphore:
-                                return await embedding_function(batch, prefix=prefix, user=user)
+                                return await embedding_function(batch, prefix=prefix, user=user, target=target)
 
                         tasks = [generate_batch_with_semaphore(batch) for batch in batches]
                     else:
-                        tasks = [embedding_function(batch, prefix=prefix, user=user) for batch in batches]
+                        tasks = [
+                            embedding_function(batch, prefix=prefix, user=user, target=target) for batch in batches
+                        ]
                     batch_results = await asyncio.gather(*tasks)
                 else:
                     log.debug('generate_multiple_async: Processing %s batches sequentially', len(batches))
                     batch_results = []
                     for batch in batches:
-                        batch_results.append(await embedding_function(batch, prefix=prefix, user=user))
+                        batch_results.append(await embedding_function(batch, prefix=prefix, user=user, target=target))
 
                 # Flatten results — raise if any batch failed
                 embeddings = []
@@ -1195,7 +1206,7 @@ def get_embedding_function(
                 )
                 return embeddings
             else:
-                return await embedding_function(query, prefix, user)
+                return await embedding_function(query, prefix, user, target=target)
 
         return async_embedding_function
     else:
@@ -1239,6 +1250,24 @@ async def generate_embeddings(
         await service_dispatch.ensure_ready('embedding', base_url=url)
         embeddings = await agenerate_openai_batch_embeddings(
             model, text if isinstance(text, list) else [text], url, key, prefix, user
+        )
+        if embeddings is None:
+            return None
+        return embeddings[0] if isinstance(text, str) else embeddings
+    elif engine == 'provider':
+        from open_webui.utils import service_dispatch
+        from open_webui.utils.media_assignment import EMBEDDING, resolve_media_target
+
+        target = kwargs.get('target') or await resolve_media_target(EMBEDDING, None)
+        await service_dispatch.ensure_ready('embedding', base_url=target.base_url or None)
+        embeddings = await agenerate_openai_batch_embeddings(
+            target.upstream_model or target.model,
+            text if isinstance(text, list) else [text],
+            target.base_url,
+            target.api_key,
+            prefix,
+            user,
+            endpoint=target.endpoint,
         )
         if embeddings is None:
             return None

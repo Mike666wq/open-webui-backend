@@ -517,6 +517,19 @@ async def unload_embedding_model(request: Request):
 async def update_embedding_config(request: Request, form_data: EmbeddingModelUpdateForm, user=Depends(get_admin_user)):
     if USE_SLIM and form_data.RAG_EMBEDDING_ENGINE == '':
         raise HTTPException(400, 'Slim requires an external embedding engine (openai, ollama, azure_openai).')
+    from open_webui.utils.media_assignment import EMBEDDING, assignment_mode
+
+    current_mode = await assignment_mode(EMBEDDING)
+    if current_mode == 'provider' and form_data.RAG_EMBEDDING_ENGINE != 'provider':
+        raise HTTPException(
+            409,
+            'MEDIA_ASSIGNED_TO_PROVIDER: 向量嵌入当前由模型连接提供；请先在 模型用途 中回退到旧配置，再修改这些字段。',
+        )
+    if form_data.RAG_EMBEDDING_ENGINE == 'provider' and current_mode != 'provider':
+        raise HTTPException(
+            400,
+            'MEDIA_NOT_CONFIGURED: 向量嵌入尚未指派到模型连接，请通过 /api/v1/providers/media-assignment/embedding 指派。',
+        )
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
     log.info('Updating embedding model: %s to %s', config['rag.embedding_model'], form_data.RAG_EMBEDDING_MODEL)
     await unload_embedding_model(request)
@@ -554,21 +567,29 @@ async def update_embedding_config(request: Request, form_data: EmbeddingModelUpd
             config['rag.embedding_model'],
             request.app.state.ef,
             (
-                config['rag.openai.api_base_url']
-                if config['rag.embedding_engine'] == 'openai'
+                ''
+                if config['rag.embedding_engine'] == 'provider'
                 else (
-                    config['rag.ollama.base_url']
-                    if config['rag.embedding_engine'] == 'ollama'
-                    else config['rag.azure_openai.base_url']
+                    config['rag.openai.api_base_url']
+                    if config['rag.embedding_engine'] == 'openai'
+                    else (
+                        config['rag.ollama.base_url']
+                        if config['rag.embedding_engine'] == 'ollama'
+                        else config['rag.azure_openai.base_url']
+                    )
                 )
             ),
             (
-                config['rag.openai.api_key']
-                if config['rag.embedding_engine'] == 'openai'
+                ''
+                if config['rag.embedding_engine'] == 'provider'
                 else (
-                    config['rag.ollama.api_key']
-                    if config['rag.embedding_engine'] == 'ollama'
-                    else config['rag.azure_openai.api_key']
+                    config['rag.openai.api_key']
+                    if config['rag.embedding_engine'] == 'openai'
+                    else (
+                        config['rag.ollama.api_key']
+                        if config['rag.embedding_engine'] == 'ollama'
+                        else config['rag.azure_openai.api_key']
+                    )
                 )
             ),
             config['rag.embedding_batch_size'],
@@ -1560,21 +1581,29 @@ async def save_docs_to_vector_db(
             config['rag.embedding_model'],
             request.app.state.ef,
             (
-                config['rag.openai.api_base_url']
-                if config['rag.embedding_engine'] == 'openai'
+                ''
+                if config['rag.embedding_engine'] == 'provider'
                 else (
-                    config['rag.ollama.base_url']
-                    if config['rag.embedding_engine'] == 'ollama'
-                    else config['rag.azure_openai.base_url']
+                    config['rag.openai.api_base_url']
+                    if config['rag.embedding_engine'] == 'openai'
+                    else (
+                        config['rag.ollama.base_url']
+                        if config['rag.embedding_engine'] == 'ollama'
+                        else config['rag.azure_openai.base_url']
+                    )
                 )
             ),
             (
-                config['rag.openai.api_key']
-                if config['rag.embedding_engine'] == 'openai'
+                ''
+                if config['rag.embedding_engine'] == 'provider'
                 else (
-                    config['rag.ollama.api_key']
-                    if config['rag.embedding_engine'] == 'ollama'
-                    else config['rag.azure_openai.api_key']
+                    config['rag.openai.api_key']
+                    if config['rag.embedding_engine'] == 'openai'
+                    else (
+                        config['rag.ollama.api_key']
+                        if config['rag.embedding_engine'] == 'ollama'
+                        else config['rag.azure_openai.api_key']
+                    )
                 )
             ),
             config['rag.embedding_batch_size'],

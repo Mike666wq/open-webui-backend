@@ -178,7 +178,6 @@ from open_webui.routers import (
     providers,
     provider_auth,
     kimi_auth,
-    asr_gateway,
     services,
     workspace_loop,
     notifications,
@@ -798,26 +797,36 @@ async def initialize_runtime_config(app: FastAPI):
         'rag.reranking_batch_size',
     )
     embedding_engine = rag_config.get('rag.embedding_engine')
+    # Provider mode resolves its endpoint, credential and model from the
+    # assigned connection at call time; the legacy URL/key placeholders stay empty.
     app.state.EMBEDDING_FUNCTION = get_embedding_function(
         embedding_engine,
         rag_config.get('rag.embedding_model'),
         embedding_function=app.state.ef,
         url=(
-            rag_config.get('rag.openai.api_base_url')
-            if embedding_engine == 'openai'
+            ''
+            if embedding_engine == 'provider'
             else (
-                rag_config.get('rag.ollama.base_url')
-                if embedding_engine == 'ollama'
-                else rag_config.get('rag.azure_openai.base_url')
+                rag_config.get('rag.openai.api_base_url')
+                if embedding_engine == 'openai'
+                else (
+                    rag_config.get('rag.ollama.base_url')
+                    if embedding_engine == 'ollama'
+                    else rag_config.get('rag.azure_openai.base_url')
+                )
             )
         ),
         key=(
-            rag_config.get('rag.openai.api_key')
-            if embedding_engine == 'openai'
+            ''
+            if embedding_engine == 'provider'
             else (
-                rag_config.get('rag.ollama.api_key')
-                if embedding_engine == 'ollama'
-                else rag_config.get('rag.azure_openai.api_key')
+                rag_config.get('rag.openai.api_key')
+                if embedding_engine == 'openai'
+                else (
+                    rag_config.get('rag.ollama.api_key')
+                    if embedding_engine == 'ollama'
+                    else rag_config.get('rag.azure_openai.api_key')
+                )
             )
         ),
         embedding_batch_size=rag_config.get('rag.embedding_batch_size'),
@@ -925,7 +934,6 @@ app.include_router(recordings.router, prefix='/api/v1/recordings', tags=['record
 app.include_router(providers.router, prefix='/api/v1/providers', tags=['providers'])
 app.include_router(provider_auth.router, prefix='/api/v1/providers/auth/chatgpt', tags=['provider-auth'])
 app.include_router(kimi_auth.router, prefix='/api/v1/providers/auth/kimi', tags=['provider-auth'])
-app.include_router(asr_gateway.router, prefix='/api/v1/asr', tags=['asr'])
 app.include_router(services.router, prefix='/api/v1/services', tags=['services'])
 app.include_router(workspace_loop.router, prefix='/api/v1/notes', tags=['notes'])
 app.include_router(notes.router, prefix='/api/v1/notes', tags=['notes'])

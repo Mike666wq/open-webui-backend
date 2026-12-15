@@ -38,17 +38,10 @@ async def get_config(user=Depends(get_verified_user)):
     result['effective_max_size_mb'] = (
         min(result['max_size_mb'], float(rag_limit)) if rag_limit else result['max_size_mb']
     )
-    from open_webui.utils.providers import stable_model_id
+    from open_webui.utils.media_assignment import TRANSCRIPTION, assigned_model_ref
 
-    model = await Config.get('audio.stt.model') or ''
     result['default_model_ref'] = (
-        (
-            model
-            if model.startswith('provider:')
-            else stable_model_id(await Config.get('audio.stt.provider_connection_id'), model)
-        )
-        if await Config.get('audio.stt.engine') == 'provider' and model
-        else ''
+        await assigned_model_ref(TRANSCRIPTION) if await Config.get('audio.stt.engine') == 'provider' else ''
     )
     result['configured'] = True
     try:
@@ -104,14 +97,9 @@ async def create_recording(
     user=Depends(get_verified_user),
 ):
     if not model_ref and await Config.get('audio.stt.engine') == 'provider':
-        from open_webui.utils.providers import stable_model_id
+        from open_webui.utils.media_assignment import TRANSCRIPTION, assigned_model_ref
 
-        selected = await Config.get('audio.stt.model')
-        model_ref = (
-            selected
-            if selected.startswith('provider:')
-            else stable_model_id(await Config.get('audio.stt.provider_connection_id'), selected)
-        )
+        model_ref = await assigned_model_ref(TRANSCRIPTION) or None
     await service.authorize(user, stt=True, model_ref=model_ref)
     if not idempotency_key.strip() or len(language) > 20:
         raise HTTPException(400, 'Invalid request key or language')

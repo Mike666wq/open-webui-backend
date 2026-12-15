@@ -53,7 +53,6 @@ from open_webui.env import (
 )
 from open_webui.events import EVENTS, publish_event
 from open_webui.models.config import Config
-from open_webui.routers import asr_gateway
 from open_webui.routers.audio import realtime
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
@@ -343,8 +342,26 @@ async def get_audio_config(request: Request, user=Depends(get_admin_user)):
 async def update_audio_config(request: Request, form_data: AudioConfigUpdateForm, user=Depends(get_admin_user)):
     if form_data.tts.ENGINE == 'provider':
         await resolve_configured_media(form_data.tts.PROVIDER_CONNECTION_ID, form_data.tts.MODEL, user, 'speech')
-    if form_data.stt.ENGINE == 'provider':
-        await resolve_configured_media(form_data.stt.PROVIDER_CONNECTION_ID, form_data.stt.MODEL, user, 'transcription')
+    from open_webui.utils.media_assignment import TRANSCRIPTION, assignment_mode
+    from open_webui.utils.providers import resolve_instance_media, stable_model_id
+
+    stt_mode = await assignment_mode(TRANSCRIPTION)
+    if stt_mode == 'provider':
+        if form_data.stt.ENGINE != 'provider':
+            raise HTTPException(
+                409,
+                'MEDIA_ASSIGNED_TO_PROVIDER: 语音转写当前由模型连接提供；请先在 模型用途 中回退到旧配置，再修改语音页的模型字段。',
+            )
+    elif form_data.stt.ENGINE == 'provider':
+        model_value = (form_data.stt.MODEL or '').strip()
+        if not model_value:
+            raise HTTPException(400, 'Select a model for this provider connection')
+        stable = (
+            model_value
+            if model_value.startswith('provider:')
+            else stable_model_id(form_data.stt.PROVIDER_CONNECTION_ID, model_value)
+        )
+        await resolve_instance_media(stable, TRANSCRIPTION)
     if USE_SLIM:
         current = await Config.get_many('audio.stt.engine', 'audio.tts.engine')
         if form_data.stt.ENGINE == '' and current.get('audio.stt.engine') != '':
@@ -362,7 +379,19 @@ async def update_audio_config(request: Request, form_data: AudioConfigUpdateForm
     }
     # A blank key box means "keep the stored credential"; the browser never saw
     # the real value, so writing the blank through would erase it.
-    await Config.upsert(await restore_secrets(updates, {}))
+    updates = await restore_secrets(updates, {})
+    if stt_mode == 'provider':
+        # The assigned connection owns engine/model/endpoint/credential; the
+        # legacy block stays untouched while the assignment is active.
+        for key in (
+            'audio.stt.engine',
+            'audio.stt.model',
+            'audio.stt.provider_connection_id',
+            'audio.stt.openai.api_base_url',
+            'audio.stt.openai.api_key',
+        ):
+            updates.pop(key, None)
+    await Config.upsert(updates)
 
     if form_data.stt.ENGINE == '' and not USE_SLIM:
         request.app.state.faster_whisper_model = await asyncio.to_thread(
@@ -1159,52 +1188,54 @@ async def _transcribe_openai(
     model_ref: str | None = None,
 ):
     """Transcribe audio via an OpenAI-compatible STT endpoint."""
+    from open_webui.utils.media_assignment import TRANSCRIPTION, resolve_media_target
     from open_webui.utils.provider_capabilities import provider_family
 
     r = None
     is_gateway = False
+    provider_mode = False
     try:
         connection = None
-        if use_provider:
-            resolved = (
-                await resolve_media_model(model_ref, user, 'transcription')
-                if model_ref
-                else await resolve_configured_media(
-                    await Config.get('audio.stt.provider_connection_id'),
-                    await Config.get('audio.stt.model'),
-                    user,
-                    'transcription',
-                )
+        resolved = None
+        if model_ref:
+            from open_webui.utils.media_assignment import resolve_transcription_reference
+
+            resolved = await resolve_transcription_reference(model_ref, user)
+        # Single resolution entry: provider assignment (instance scope, no
+        # per-user grant) or the legacy block; provider failure never falls
+        # back to the legacy address.
+        target = await resolve_media_target(TRANSCRIPTION, user, resolved=resolved)
+        provider_mode = target.mode == 'provider'
+        connection = target.connection if provider_mode else None
+        api_key = target.api_key
+        if provider_mode and target.adapter == 'minimax-transcription':
+            return await _transcribe_minimax(
+                request,
+                file_path,
+                filename,
+                languages,
+                file_dir,
+                id,
+                user,
+                target.resolved,
+                api_key,
+                response_format=response_format,
             )
-            connection, api_key = await get_media_api_connection(resolved.connection.id, user)
-            adapter = (resolved.model_metadata.get('uses') or {}).get('transcription')
-            if adapter == 'minimax-transcription':
-                return await _transcribe_minimax(
-                    request,
-                    file_path,
-                    filename,
-                    languages,
-                    file_dir,
-                    id,
-                    user,
-                    resolved,
-                    api_key,
-                    response_format=response_format,
-                )
-            api_base_url = provider_base_url(connection)
+        api_base_url = target.base_url
+        if provider_mode:
+            api_endpoint = target.endpoint or f'{api_base_url}/audio/transcriptions'
             request_format = 'multipart'
+            from open_webui.utils import service_dispatch
+
+            await service_dispatch.ensure_ready('asr', base_url=api_base_url)
         else:
-            api_key = await Config.get('audio.stt.openai.api_key')
-            api_base_url = await Config.get('audio.stt.openai.api_base_url')
+            api_endpoint = f'{api_base_url}/audio/transcriptions'
             request_format = (await Config.get('audio.stt.openai.api_request_format') or 'multipart').lower()
-            is_gateway = asr_gateway.is_legacy_gateway(api_base_url)
-            if is_gateway:
-                await asr_gateway.check_gateway_for_transcription()
-            else:
-                from open_webui.utils import service_dispatch
+            from open_webui.utils import service_dispatch
 
-                await service_dispatch.ensure_ready('asr', base_url=api_base_url)
+            await service_dispatch.ensure_ready('asr', base_url=api_base_url)
 
+        model_name = target.upstream_model if provider_mode else target.model
         headers = {'Authorization': f'Bearer {api_key}'}
         trace_id = None
         if connection and provider_family(connection) == 'siliconflow':
@@ -1215,7 +1246,7 @@ async def _transcribe_openai(
 
         async with media_http_session(connection) as session:
             for language in languages:
-                payload = {'model': resolved.upstream_model_id if use_provider else await Config.get('audio.stt.model')}
+                payload = {'model': model_name}
                 if connection and provider_family(connection) == 'siliconflow':
                     language = None
                     response_format = None
@@ -1233,7 +1264,7 @@ async def _transcribe_openai(
                         }
 
                     r = await session.post(
-                        url=f'{api_base_url}/audio/transcriptions',
+                        url=api_endpoint,
                         headers={**headers, 'Content-Type': 'application/json'},
                         json=payload,
                         ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -1254,7 +1285,7 @@ async def _transcribe_openai(
                             content_type=mimetypes.guess_type(filename)[0] or 'application/octet-stream',
                         )
                         r = await session.post(
-                            url=f'{api_base_url}/audio/transcriptions',
+                            url=api_endpoint,
                             headers=headers,
                             data=form_data,
                             ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -1265,7 +1296,7 @@ async def _transcribe_openai(
 
             # raise_for_status releases the response, so read the error body first
             await r.read()
-            if use_provider and not 200 <= r.status < 300:
+            if provider_mode and not 200 <= r.status < 300:
                 failure = provider_http_error(r.status)
                 if trace_id:
                     log.warning('Transcription provider returned HTTP %s (trace %s)', r.status, trace_id)
@@ -1293,7 +1324,7 @@ async def _transcribe_openai(
         if is_gateway and isinstance(e, (aiohttp.ClientError, ValueError)):
             log.warning('ASR gateway transcription failed (%s)', type(e).__name__)
             raise HTTPException(502, '语音转写服务暂不可用，请稍后重试或联系管理员。') from None
-        if use_provider:
+        if provider_mode:
             log.warning('Provider transcription failed (%s)', type(e).__name__)
             raise HTTPException(502, 'Could not reach the transcription provider') from None
         log.exception(e)

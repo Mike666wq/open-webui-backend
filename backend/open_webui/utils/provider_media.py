@@ -36,11 +36,12 @@ from open_webui.utils.provider_errors import (
 )
 from open_webui.utils.provider_http import validate_provider_url
 
+PURPOSE_EMBEDDING = 'embedding'
 PURPOSE_TRANSCRIPTION = 'transcription'
 PURPOSE_SPEECH = 'speech'
 PURPOSE_IMAGE = 'image'
 
-MEDIA_PURPOSES = (PURPOSE_TRANSCRIPTION, PURPOSE_SPEECH, PURPOSE_IMAGE)
+MEDIA_PURPOSES = (PURPOSE_EMBEDDING, PURPOSE_TRANSCRIPTION, PURPOSE_SPEECH, PURPOSE_IMAGE)
 
 # Media answers are larger than a model list: a base64 image is a few
 # megabytes. The bound still exists so a runaway upstream cannot exhaust the

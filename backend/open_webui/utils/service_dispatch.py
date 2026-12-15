@@ -56,14 +56,14 @@ ACTION_TOOLS = {
 
 _TOOL_BASES = ('models_status', 'model_status', 'model_start', 'model_stop', 'model_restart', 'model_configure')
 
+# Registry v2 holds lifecycle fields only. Endpoint, credential and model come
+# from the instance assignment (provider connection) or, while a purpose is
+# still on its old configuration, from the legacy rag.* / audio.stt.* keys.
 DEFAULT_SERVICES: tuple[dict[str, Any], ...] = (
     {
         'id': 'embedding',
         'name': 'Embedding 服务',
         'kind': 'embedding',
-        'base_url': 'http://192.168.31.200:18082/v1',
-        'api_key': '',
-        'model': '',
         'mcp_model': 'embedding',
         'idle_seconds': 3600,
         'auto_start': True,
@@ -72,15 +72,17 @@ DEFAULT_SERVICES: tuple[dict[str, Any], ...] = (
         'id': 'asr',
         'name': '语音转写服务',
         'kind': 'asr',
-        'base_url': 'http://192.168.31.200:18081/v1',
-        'api_key': '',
-        'model': '',
         'mcp_model': 'asr',
         'idle_seconds': 180,
         'auto_start': True,
     },
 )
 SERVICE_KINDS = ('embedding', 'asr')
+# Fixed mapping service kind -> instance purpose.
+SERVICE_PURPOSES = {'embedding': 'embedding', 'asr': 'transcription'}
+# Fields that older registries stored. They are read as a legacy fallback and
+# are never written back.
+LEGACY_FIELDS = ('base_url', 'api_key', 'model')
 
 
 class McpError(Exception):
@@ -138,16 +140,13 @@ def sanitize_service(entry: dict[str, Any], fallback: dict[str, Any] | None = No
         'id': str(service.get('id') or '').strip(),
         'name': str(service.get('name') or service.get('id') or '').strip()[:100],
         'kind': kind,
-        'base_url': str(service.get('base_url') or '').strip(),
-        'api_key': str(service.get('api_key') or ''),
-        'model': str(service.get('model') or '').strip()[:200],
         'mcp_model': str(service.get('mcp_model') or '').strip()[:64],
         'idle_seconds': idle_seconds,
         'auto_start': bool(service.get('auto_start', True)),
     }
 
 
-def merge_registry(raw: Any) -> list[dict[str, Any]]:
+def _stored_by_id(raw: Any) -> dict[str, dict[str, Any]]:
     stored = raw if isinstance(raw, list) else []
     by_id: dict[str, dict[str, Any]] = {}
     for item in stored:
@@ -156,6 +155,11 @@ def merge_registry(raw: Any) -> list[dict[str, Any]]:
         service_id = str(item.get('id') or '').strip()
         if service_id and service_id not in by_id:
             by_id[service_id] = item
+    return by_id
+
+
+def merge_registry(raw: Any) -> list[dict[str, Any]]:
+    by_id = _stored_by_id(raw)
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
     for default in default_services():
@@ -167,6 +171,20 @@ def merge_registry(raw: Any) -> list[dict[str, Any]]:
             continue
         merged.append(sanitize_service({**item, 'id': service_id}))
     return merged
+
+
+def registry_legacy(raw: Any) -> dict[str, dict[str, str]]:
+    """Legacy registry entries (old format with base_url/api_key/model), if any."""
+    legacy: dict[str, dict[str, str]] = {}
+    for service_id, item in _stored_by_id(raw).items():
+        if not any(field in item for field in LEGACY_FIELDS):
+            continue
+        legacy[service_id] = {
+            'base_url': str(item.get('base_url') or '').strip(),
+            'api_key': str(item.get('api_key') or ''),
+            'model': str(item.get('model') or '').strip()[:200],
+        }
+    return legacy
 
 
 def mask_secret(value: str | None) -> str:
@@ -334,6 +352,7 @@ class MCPHub:
 # ---------------------------------------------------------------------------
 
 _config_cache: dict[str, Any] = {'at': 0.0, 'value': None}
+_resolved_cache: dict[str, Any] = {'at': 0.0, 'value': None}
 _status_cache: dict[str, Any] = {'at': 0.0, 'value': None}
 _ready_until: dict[str, float] = {}
 _start_locks: dict[str, asyncio.Lock] = {}
@@ -342,6 +361,8 @@ _start_locks: dict[str, asyncio.Lock] = {}
 def invalidate_cache(*, ready: bool = True, status: bool = True) -> None:
     _config_cache['at'] = 0.0
     _config_cache['value'] = None
+    _resolved_cache['at'] = 0.0
+    _resolved_cache['value'] = None
     if ready:
         _ready_until.clear()
     if status:
@@ -370,14 +391,135 @@ async def load_dispatch_config(*, force: bool = False) -> dict[str, Any]:
     mcp_token = str(values.get(MCP_TOKEN_KEY) or '').strip() or os.getenv('SERVICE_DISPATCH_MCP_TOKEN', '').strip()
     timeout = _as_int(values.get(START_TIMEOUT_KEY), DEFAULT_START_TIMEOUT) or DEFAULT_START_TIMEOUT
     timeout = max(1, min(int(timeout), MAX_START_TIMEOUT))
+    raw_registry = values.get(REGISTRY_KEY)
     config = {
         'mcp_url': mcp_url,
         'mcp_token': mcp_token,
-        'services': merge_registry(values.get(REGISTRY_KEY)),
+        'services': merge_registry(raw_registry),
+        'legacy': registry_legacy(raw_registry),
         'start_timeout': timeout,
     }
     _config_cache.update(at=now, value=config)
     return config
+
+
+def _legacy_key(kind: str, field: str) -> str:
+    if kind == 'embedding':
+        keys = {
+            'base_url': 'rag.openai.api_base_url',
+            'api_key': 'rag.openai.api_key',
+            'model': 'rag.embedding_model',
+        }
+        return keys.get(field, '')
+    return {
+        'base_url': 'audio.stt.openai.api_base_url',
+        'api_key': 'audio.stt.openai.api_key',
+        'model': 'audio.stt.model',
+    }.get(field, '')
+
+
+async def _resolve_service_endpoint(service: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Where a dispatched service currently lives.
+
+    Priority: an instance assignment to a provider connection (the unified
+    path); otherwise the legacy registry entry fields; otherwise the legacy
+    rag.* / audio.stt.* keys. Never returns a credential to callers that
+    serialise this payload — routers mask or drop it.
+    """
+    kind = service.get('kind')
+    purpose = SERVICE_PURPOSES.get(kind)
+    legacy = (config.get('legacy') or {}).get(service.get('id')) or {}
+    empty = {
+        'source': 'unconfigured',
+        'base_url': '',
+        'endpoint': '',
+        'model': '',
+        'upstream_model': '',
+        'api_key': '',
+        'connection_id': '',
+        'connection_name': '',
+        'adapter': '',
+        'ready': False,
+        'error': None,
+    }
+    if purpose:
+        from open_webui.utils import media_assignment
+
+        try:
+            state = await media_assignment.assignment_state(purpose)
+        except Exception:
+            state = None
+        if state and state.get('mode') == 'provider':
+            try:
+                from open_webui.utils.media_assignment import resolve_media_target
+
+                target = await resolve_media_target(purpose, None)
+                return {
+                    'source': 'provider',
+                    'base_url': target.base_url or '',
+                    'endpoint': target.endpoint or '',
+                    'model': target.upstream_model or target.model or '',
+                    'upstream_model': target.upstream_model or target.model or '',
+                    'api_key': target.api_key or '',
+                    'connection_id': target.connection_id or '',
+                    'connection_name': state.get('connection_name') or '',
+                    'adapter': target.adapter or '',
+                    'ready': bool(state.get('ready', True)),
+                    'error': None,
+                }
+            except HTTPException as exc:
+                return {
+                    **empty,
+                    'source': 'provider',
+                    'model': state.get('model') or '',
+                    'connection_id': state.get('connection_id') or '',
+                    'connection_name': state.get('connection_name') or '',
+                    'error': exc.detail if isinstance(exc.detail, str) else str(exc.detail),
+                }
+    base = legacy.get('base_url') or ''
+    api_key = legacy.get('api_key') or ''
+    model = legacy.get('model') or ''
+    if not base:
+        base = (await Config.get(_legacy_key(kind, 'base_url'))) or ''
+    if not api_key:
+        api_key = (await Config.get(_legacy_key(kind, 'api_key'))) or ''
+    if not model:
+        model = (await Config.get(_legacy_key(kind, 'model'))) or ''
+    base = normalize_base_url(base)
+    source = 'legacy' if base or model else 'unconfigured'
+    return {
+        **empty,
+        'source': source,
+        'base_url': base,
+        'model': model,
+        'upstream_model': model,
+        'api_key': api_key,
+        'ready': bool(base),
+    }
+
+
+async def resolved_endpoints(config: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    config = config or await load_dispatch_config()
+    now = time.monotonic()
+    if _resolved_cache['value'] is not None and now - _resolved_cache['at'] < CONFIG_CACHE_TTL:
+        return _resolved_cache['value']
+    result: dict[str, dict[str, Any]] = {}
+    for item in config['services']:
+        result[item['id']] = await _resolve_service_endpoint(item, config)
+    _resolved_cache.update(at=time.monotonic(), value=result)
+    return result
+
+
+def public_provided_by(info: dict[str, Any]) -> dict[str, Any]:
+    """Safe subset of a resolved endpoint for API responses."""
+    return {
+        'source': info.get('source') or 'unconfigured',
+        'connection_id': info.get('connection_id') or '',
+        'connection_name': info.get('connection_name') or '',
+        'model': info.get('upstream_model') or info.get('model') or '',
+        'adapter': info.get('adapter') or '',
+        'ready': bool(info.get('ready')),
+    }
 
 
 def find_service(config: dict[str, Any], service_id: str) -> dict[str, Any] | None:
@@ -463,33 +605,30 @@ async def get_dispatch_status(*, force: bool = False) -> dict[str, Any]:
         except McpError as exc:
             mcp['error'] = exc.message
 
-    fallback_keys = await Config.get_many('rag.openai.api_key', 'audio.stt.openai.api_key')
-    probe_keys = []
-    for item in config['services']:
-        fallback = fallback_keys.get(
-            'rag.openai.api_key' if item['kind'] == 'embedding' else 'audio.stt.openai.api_key'
-        )
-        probe_keys.append(item['api_key'] or fallback or '')
+    endpoints = await resolved_endpoints(config)
+    resolved_list = [endpoints.get(item['id']) or {} for item in config['services']]
     probes = await asyncio.gather(
-        *(probe_endpoint(item['base_url'], key) for item, key in zip(config['services'], probe_keys))
+        *(probe_endpoint(info.get('base_url', ''), info.get('api_key', '')) for info in resolved_list)
     )
     services: list[dict[str, Any]] = []
-    for item, probe in zip(config['services'], probes):
+    for item, info, probe in zip(config['services'], resolved_list, probes):
         raw = raw_status.get(item['mcp_model']) if raw_status else None
-        services.append(
-            {
-                'id': item['id'],
-                'name': item['name'],
-                'kind': item['kind'],
-                'base_url': item['base_url'],
-                'model': item['model'],
-                'mcp_model': item['mcp_model'],
-                'idle_seconds': item['idle_seconds'],
-                'auto_start': item['auto_start'],
-                'status': normalize_model_status(raw),
-                'endpoint': probe,
-            }
-        )
+        entry = {
+            'id': item['id'],
+            'name': item['name'],
+            'kind': item['kind'],
+            'base_url': info.get('base_url', ''),
+            'model': info.get('model', ''),
+            'mcp_model': item['mcp_model'],
+            'idle_seconds': item['idle_seconds'],
+            'auto_start': item['auto_start'],
+            'provided_by': public_provided_by(info),
+            'status': normalize_model_status(raw),
+            'endpoint': probe,
+        }
+        if info.get('error'):
+            entry['resolution_error'] = info['error']
+        services.append(entry)
     result = {'mcp': mcp, 'services': services}
     _status_cache.update(at=time.monotonic(), value=result)
     return result
@@ -555,14 +694,27 @@ def _mark_ready(service_id: str) -> None:
     _ready_until[service_id] = time.monotonic() + READY_CACHE_TTL
 
 
-def _match_service(config: dict[str, Any], kind: str, base_url: str | None) -> dict[str, Any] | None:
+async def _match_service(config: dict[str, Any], kind: str, base_url: str | None) -> dict[str, Any] | None:
     target = normalize_base_url(base_url)
+    endpoints = await resolved_endpoints(config)
+    legacy = config.get('legacy') or {}
     for item in config['services']:
         if item['kind'] != kind or not item.get('auto_start') or not item.get('mcp_model'):
             continue
-        if target and normalize_base_url(item['base_url']) != target:
-            continue
-        return item
+        if not target:
+            return item
+        info = endpoints.get(item['id']) or {}
+        candidates = {normalize_base_url(info.get('base_url'))}
+        legacy_base = normalize_base_url((legacy.get(item['id']) or {}).get('base_url'))
+        if legacy_base:
+            candidates.add(legacy_base)
+        candidates.discard('')
+        if not candidates:
+            # Registry v2 has no endpoint and no legacy fallback is configured:
+            # the kind is the only identity left, so the request matches it.
+            return item
+        if target in candidates:
+            return item
     return None
 
 
@@ -648,7 +800,7 @@ async def ensure_ready(kind: str, *, base_url: str | None = None, force: bool = 
     if not mcp_configured(config):
         return
 
-    service = _match_service(config, kind, base_url)
+    service = await _match_service(config, kind, base_url)
     if service is None:
         return
 

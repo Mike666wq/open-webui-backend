@@ -24,7 +24,6 @@ from open_webui.models.recordings import Recording
 from open_webui.models.users import Users
 from open_webui.routers.notes import check_notes_access
 from open_webui.utils.access_control import has_permission
-from open_webui.utils.providers import get_media_api_connection
 from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -67,15 +66,18 @@ async def authorize(user, *, stt=False, model_ref=None):
         if user.role != 'admin' and not await has_permission(user.id, 'chat.stt', await Config.get('user.permissions')):
             raise HTTPException(403, 'Speech-to-text permission is required')
         if model_ref:
-            from open_webui.utils.providers import resolve_media_model
+            from open_webui.utils.media_assignment import resolve_transcription_reference
 
-            await resolve_media_model(model_ref, user, 'transcription')
+            await resolve_transcription_reference(model_ref, user)
             return
         engine = await Config.get('audio.stt.engine')
         if engine not in ('provider', 'openai', 'azure', 'deepgram', 'mistral'):
             raise HTTPException(400, 'Configure a server-side cloud ASR in Admin Settings → Audio first')
         if engine == 'provider':
-            await get_media_api_connection(await Config.get('audio.stt.provider_connection_id'), user)
+            # Instance assignment: structural checks only, no per-user grant.
+            from open_webui.utils.media_assignment import TRANSCRIPTION, resolve_media_target
+
+            await resolve_media_target(TRANSCRIPTION, user)
         else:
             key = {
                 'openai': 'openai.api_key',
@@ -113,9 +115,10 @@ async def chunk_seconds_for(resolved) -> int:
 
 async def references(model_ref=None, user=None):
     if model_ref:
-        from open_webui.utils.providers import provider_base_url, resolve_media_model
+        from open_webui.utils.media_assignment import resolve_transcription_reference
+        from open_webui.utils.providers import provider_base_url
 
-        resolved = await resolve_media_model(model_ref, user, 'transcription')
+        resolved = await resolve_transcription_reference(model_ref, user)
         adapter = (resolved.model_metadata.get('uses') or {}).get('transcription')
         chunk_seconds = await chunk_seconds_for(resolved)
         endpoint = provider_base_url(resolved.connection)
