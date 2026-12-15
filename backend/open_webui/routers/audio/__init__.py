@@ -1200,6 +1200,10 @@ async def _transcribe_openai(
             is_gateway = asr_gateway.is_legacy_gateway(api_base_url)
             if is_gateway:
                 await asr_gateway.check_gateway_for_transcription()
+            else:
+                from open_webui.utils import service_dispatch
+
+                await service_dispatch.ensure_ready('asr', base_url=api_base_url)
 
         headers = {'Authorization': f'Bearer {api_key}'}
         trace_id = None

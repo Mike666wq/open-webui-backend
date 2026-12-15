@@ -1234,6 +1234,9 @@ async def generate_embeddings(
             return None
         return embeddings[0] if isinstance(text, str) else embeddings
     elif engine == 'openai':
+        from open_webui.utils import service_dispatch
+
+        await service_dispatch.ensure_ready('embedding', base_url=url)
         embeddings = await agenerate_openai_batch_embeddings(
             model, text if isinstance(text, list) else [text], url, key, prefix, user
         )

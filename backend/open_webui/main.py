@@ -179,6 +179,7 @@ from open_webui.routers import (
     provider_auth,
     kimi_auth,
     asr_gateway,
+    services,
     workspace_loop,
     notifications,
     ollama,
@@ -925,6 +926,7 @@ app.include_router(providers.router, prefix='/api/v1/providers', tags=['provider
 app.include_router(provider_auth.router, prefix='/api/v1/providers/auth/chatgpt', tags=['provider-auth'])
 app.include_router(kimi_auth.router, prefix='/api/v1/providers/auth/kimi', tags=['provider-auth'])
 app.include_router(asr_gateway.router, prefix='/api/v1/asr', tags=['asr'])
+app.include_router(services.router, prefix='/api/v1/services', tags=['services'])
 app.include_router(workspace_loop.router, prefix='/api/v1/notes', tags=['notes'])
 app.include_router(notes.router, prefix='/api/v1/notes', tags=['notes'])
 app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
