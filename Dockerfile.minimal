@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Minimal runtime image: no local ML stack (torch/transformers/spacy/...),
+# no removed feature routers/workers (OPEN_WEBUI_MINIMAL=true).
+# Built on upstream Python directly so none of the heavy base-image packages exist.
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    PIP_NO_CACHE_DIR=1
+
+# Runtime binaries kept from the full image: ffmpeg/ffprobe for recording
+# transcription, LibreOffice for legacy .ppt/.doc conversion and preview,
+# curl+jq for the container healthcheck.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        jq \
+        ffmpeg \
+        libreoffice-impress \
+        libreoffice-writer \
+        fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/backend
+
+COPY backend/requirements-minimal.txt /tmp/requirements-minimal.txt
+RUN python -m pip install --no-cache-dir -r /tmp/requirements-minimal.txt \
+    && rm -f /tmp/requirements-minimal.txt
+
+ARG BUILD_HASH=local-development
+ARG FRONTEND_COMMIT=unknown
+LABEL org.opencontainers.image.title="Open WebUI Backend (minimal)" \
+      org.opencontainers.image.source="https://github.com/Mike666wq/open-webui-backend" \
+      org.opencontainers.image.revision="${BUILD_HASH}" \
+      io.openwebui.upstream.version="0.12.2" \
+      io.openwebui.frontend.commit="${FRONTEND_COMMIT}" \
+      io.openwebui.variant="minimal"
+
+COPY backend/open_webui/ /app/backend/open_webui/
+COPY backend/start.sh backend/requirements-minimal.txt /app/backend/
+COPY package.json CHANGELOG.md backend.upstream.json frontend.lock.json /app/
+COPY LICENSE LICENSE_HISTORY LICENSE_NOTICE CONTRIBUTOR_LICENSE_AGREEMENT /app/licenses/
+COPY .build/frontend/ /app/build/
+COPY scripts/frontend_archive.py /app/backend-build/frontend_archive.py
+COPY scripts/soffice-wrapper.sh /usr/local/bin/soffice
+RUN chmod +x /usr/local/bin/soffice \
+    && ln -sf /usr/local/bin/soffice /usr/local/bin/libreoffice
+COPY scripts/chatgpt-authorize.py /app/scripts/chatgpt-authorize.py
+
+ENV FRONTEND_BUILD_DIR=/app/build \
+    FRONTEND_LOCK_FILE=/app/frontend.lock.json \
+    WEBUI_BUILD_HASH=${BUILD_HASH} \
+    DOCKER=true \
+    ENV=prod \
+    PORT=8080 \
+    HOME=/root \
+    SCARF_NO_ANALYTICS=true \
+    DO_NOT_TRACK=true \
+    ANONYMIZED_TELEMETRY=false \
+    OPEN_WEBUI_MINIMAL=true
+
+# Recheck all bytes inside a manually invoked build, not just its manifest.
+RUN python -c 'import json,pathlib,sys; sys.path.insert(0,"/app/backend-build"); from frontend_archive import verify_directory; root=pathlib.Path("/app"); lock=json.loads((root/"frontend.lock.json").read_text()); print(verify_directory(root/"build",lock)); assert (root/"build/static").is_dir()'
+
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+    CMD curl --silent --fail http://localhost:${PORT:-8080}/health | jq -ne 'input.status == true' || exit 1
+
+CMD ["bash", "start.sh"]

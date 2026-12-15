@@ -41,6 +41,8 @@ except ImportError:
 
 DOCKER = os.getenv('DOCKER', 'False').lower() == 'true'
 USE_SLIM = os.getenv('USE_SLIM_DOCKER', 'False').lower() == 'true'
+# Minimal image: heavy optional features are not installed; skip their routers and workers.
+MINIMAL_IMAGE = os.getenv('OPEN_WEBUI_MINIMAL', 'False').lower() == 'true'
 
 USE_CUDA = os.getenv('USE_CUDA_DOCKER', 'false')
 DEVICE_TYPE = 'cpu'

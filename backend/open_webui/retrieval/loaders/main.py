@@ -9,7 +9,6 @@ import zipfile
 import ftfy
 import requests
 from fastapi import HTTPException
-from azure.identity import DefaultAzureCredential
 from langchain_core.documents import Document
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_SSL,
@@ -704,6 +703,8 @@ class Loader:
                     api_model=self.config['rag.document_intelligence_model'],
                 )
             else:
+                from azure.identity import DefaultAzureCredential
+
                 loader = DocumentIntelligenceLoader(
                     file_path=file_path,
                     api_endpoint=self.config['rag.document_intelligence_endpoint'],

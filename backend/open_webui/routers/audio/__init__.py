@@ -41,6 +41,7 @@ from open_webui.config import (
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
+    MINIMAL_IMAGE,
     AIOHTTP_CLIENT_SESSION_SSL,
     AIOHTTP_CLIENT_TIMEOUT,
     AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST,
@@ -53,7 +54,8 @@ from open_webui.env import (
 )
 from open_webui.events import EVENTS, publish_event
 from open_webui.models.config import Config
-from open_webui.routers.audio import realtime
+if not MINIMAL_IMAGE:
+    from open_webui.routers.audio import realtime
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import include_user_info_headers
@@ -79,7 +81,8 @@ if not USE_SLIM:
 
 log = logging.getLogger(__name__)
 router = APIRouter()
-router.include_router(realtime.router)
+if not MINIMAL_IMAGE:
+    router.include_router(realtime.router)
 
 # Constants
 

@@ -32,11 +32,6 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.documents import Document
-from langchain_text_splitters import (
-    MarkdownHeaderTextSplitter,
-    RecursiveCharacterTextSplitter,
-    TokenTextSplitter,
-)
 from open_webui.config import (
     Config,
     DEFAULT_LOCALE,
@@ -1468,6 +1463,16 @@ def _chunk_docs(
             raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
 
     if split:
+        # Import lazily: langchain_text_splitters eagerly imports optional local
+        # ML stacks (sentence-transformers, spaCy) when they happen to be
+        # installed. Chunking only needs the pure splitter classes, so keep the
+        # import off the application startup path and out of minimal images.
+        from langchain_text_splitters import (
+            MarkdownHeaderTextSplitter,
+            RecursiveCharacterTextSplitter,
+            TokenTextSplitter,
+        )
+
         if config['rag.enable_markdown_header_text_splitter']:
             log.info('Using markdown header text splitter')
             # Define headers to split on - covering most common markdown header levels

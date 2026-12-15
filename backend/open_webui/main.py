@@ -108,6 +108,7 @@ from open_webui.env import (
     LICENSE_KEY,
     LOG_FORMAT,
     MAX_BODY_LOG_SIZE,
+    MINIMAL_IMAGE,
     # Redis
     REDIS_KEY_PREFIX,
     REDIS_TASK_TTL,
@@ -151,25 +152,14 @@ from open_webui.models.models import Models, normalize_model_tags
 from open_webui.models.groups import Groups, resolve_group_default_models
 from open_webui.models.users import Users
 from open_webui.routers import (
-    apps,
-    analytics,
     audio,
     auths,
-    automations,
-    calendar,
-    channels,
-    chats,
-    comments,
     configs,
-    evaluations,
     files,
     folders,
-    functions,
     groups,
-    images,
     knowledge,
     machines,
-    memories,
     mfa,
     models,
     notes,
@@ -183,18 +173,35 @@ from open_webui.routers import (
     notifications,
     ollama,
     openai,
-    pipelines,
-    prompts,
     retrieval,
     scim,
     search,
-    skills,
     tasks,
-    tools,
     users,
     utils,
-    videos,
 )
+
+if not MINIMAL_IMAGE:
+    # Features removed from the minimal image are imported lazily so their
+    # modules (and optional plugins) never load there.
+    from open_webui.routers import (
+        analytics,
+        apps,
+        automations,
+        calendar,
+        channels,
+        chats,
+        comments,
+        evaluations,
+        functions,
+        images,
+        memories,
+        pipelines,
+        prompts,
+        skills,
+        tools,
+        videos,
+    )
 from open_webui.routers.retrieval import (
     get_ef,
     get_embedding_function,
@@ -459,8 +466,9 @@ async def lifespan(app: FastAPI):
 
     # This should be blocking (sync) so functions are not deactivated on first /get_models calls
     # when the first user lands on the / route.
-    log.info('Installing external dependencies of functions and tools...')
-    await install_tool_and_function_dependencies()
+    if not MINIMAL_IMAGE:
+        log.info('Installing external dependencies of functions and tools...')
+        await install_tool_and_function_dependencies()
 
     app.state.redis = get_redis_client(async_mode=True)
     from open_webui.socket.apps import connections as app_connections
@@ -481,9 +489,10 @@ async def lifespan(app: FastAPI):
     app.state.periodic_usage_pool_cleanup = asyncio.create_task(periodic_usage_pool_cleanup())
     app.state.periodic_session_pool_cleanup = asyncio.create_task(periodic_session_pool_cleanup())
 
-    from open_webui.utils.automations import scheduler_worker_loop
+    if not MINIMAL_IMAGE:
+        from open_webui.utils.automations import scheduler_worker_loop
 
-    app.state.scheduler_worker_loop = asyncio.create_task(scheduler_worker_loop(app))
+        app.state.scheduler_worker_loop = asyncio.create_task(scheduler_worker_loop(app))
 
     if await Config.get('models.base_models_cache'):
         try:
@@ -510,7 +519,7 @@ async def lifespan(app: FastAPI):
             log.warning(f'Failed to pre-fetch models at startup: {e}')
 
     # Pre-fetch tool server specs so the first request doesn't pay the latency cost
-    if ENABLE_TOOL_SERVERS and (
+    if not MINIMAL_IMAGE and ENABLE_TOOL_SERVERS and (
         await Config.get('tool_server.connections', []) or await Config.get('machines.connections', [])
     ):
         mock_request = Request(
@@ -619,7 +628,9 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
-    app.state.scheduler_worker_loop.cancel()
+    scheduler_worker_loop = getattr(app.state, 'scheduler_worker_loop', None)
+    if scheduler_worker_loop is not None:
+        scheduler_worker_loop.cancel()
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 
@@ -906,10 +917,13 @@ app.include_router(ollama.router, prefix='/ollama', tags=['ollama'])
 app.include_router(openai.router, prefix='/openai', tags=['openai'])
 
 
-app.include_router(pipelines.router, prefix='/api/v1/pipelines', tags=['pipelines'])
+if not MINIMAL_IMAGE:
+    app.include_router(pipelines.router, prefix='/api/v1/pipelines', tags=['pipelines'])
 app.include_router(tasks.router, prefix='/api/v1/tasks', tags=['tasks'])
-app.include_router(images.router, prefix='/api/v1/images', tags=['images'])
-app.include_router(videos.router, prefix='/api/v1/videos', tags=['videos'])
+if not MINIMAL_IMAGE:
+    app.include_router(images.router, prefix='/api/v1/images', tags=['images'])
+if not MINIMAL_IMAGE:
+    app.include_router(videos.router, prefix='/api/v1/videos', tags=['videos'])
 
 app.include_router(audio.router, prefix='/api/v1/audio', tags=['audio'])
 app.include_router(retrieval.router, prefix='/api/v1/retrieval', tags=['retrieval'])
@@ -925,10 +939,14 @@ app.include_router(mfa.router, prefix='/api/v1/auths/mfa', tags=['auths'])
 app.include_router(users.router, prefix='/api/v1/users', tags=['users'])
 
 
-app.include_router(apps.router, prefix='/api/v1/apps', tags=['apps'])
-app.include_router(channels.router, prefix='/api/v1/channels', tags=['channels'])
-app.include_router(chats.router, prefix='/api/v1/chats', tags=['chats'])
-app.include_router(comments.router, prefix='/api/v1/comments', tags=['comments'])
+if not MINIMAL_IMAGE:
+    app.include_router(apps.router, prefix='/api/v1/apps', tags=['apps'])
+if not MINIMAL_IMAGE:
+    app.include_router(channels.router, prefix='/api/v1/channels', tags=['channels'])
+if not MINIMAL_IMAGE:
+    app.include_router(chats.router, prefix='/api/v1/chats', tags=['chats'])
+if not MINIMAL_IMAGE:
+    app.include_router(comments.router, prefix='/api/v1/comments', tags=['comments'])
 app.include_router(resources.router, prefix='/api/v1/resources', tags=['resources'])
 app.include_router(recordings.router, prefix='/api/v1/recordings', tags=['recordings'])
 app.include_router(providers.router, prefix='/api/v1/providers', tags=['providers'])
@@ -943,22 +961,30 @@ app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 app.include_router(models.router, prefix='/api/v1/models', tags=['models'])
 app.include_router(notifications.router, prefix='/api/v1/notifications', tags=['notifications'])
 app.include_router(knowledge.router, prefix='/api/v1/knowledge', tags=['knowledge'])
-app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
-app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
-app.include_router(skills.router, prefix='/api/v1/skills', tags=['skills'])
+if not MINIMAL_IMAGE:
+    app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
+if not MINIMAL_IMAGE:
+    app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
+if not MINIMAL_IMAGE:
+    app.include_router(skills.router, prefix='/api/v1/skills', tags=['skills'])
 
-app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories'])
+if not MINIMAL_IMAGE:
+    app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories'])
 app.include_router(folders.router, prefix='/api/v1/folders', tags=['folders'])
 app.include_router(groups.router, prefix='/api/v1/groups', tags=['groups'])
 app.include_router(files.router, prefix='/api/v1/files', tags=['files'])
-app.include_router(functions.router, prefix='/api/v1/functions', tags=['functions'])
-app.include_router(evaluations.router, prefix='/api/v1/evaluations', tags=['evaluations'])
-if ENABLE_ADMIN_ANALYTICS:
+if not MINIMAL_IMAGE:
+    app.include_router(functions.router, prefix='/api/v1/functions', tags=['functions'])
+if not MINIMAL_IMAGE:
+    app.include_router(evaluations.router, prefix='/api/v1/evaluations', tags=['evaluations'])
+if ENABLE_ADMIN_ANALYTICS and not MINIMAL_IMAGE:
     app.include_router(analytics.router, prefix='/api/v1/analytics', tags=['analytics'])
 app.include_router(utils.router, prefix='/api/v1/utils', tags=['utils'])
 app.include_router(machines.router, prefix='/api/v1/machines', tags=['machines'])
-app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
-app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
+if not MINIMAL_IMAGE:
+    app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
+if not MINIMAL_IMAGE:
+    app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
