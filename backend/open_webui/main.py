@@ -2638,6 +2638,7 @@ async def get_app_config(request: Request):
         },
         'features': {
             'slim': USE_SLIM,
+            'minimal': MINIMAL_IMAGE,
             'auth_sessions': True,
             'tether': ENABLE_WEBSOCKET_SUPPORT and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
             # Public: required by login/signup page pre-auth
