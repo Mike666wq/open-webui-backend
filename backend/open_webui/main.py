@@ -159,6 +159,7 @@ from open_webui.routers import (
     folders,
     groups,
     knowledge,
+    knowledge_documents,
     machines,
     mfa,
     models,
@@ -961,6 +962,7 @@ app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 app.include_router(models.router, prefix='/api/v1/models', tags=['models'])
 app.include_router(notifications.router, prefix='/api/v1/notifications', tags=['notifications'])
 app.include_router(knowledge.router, prefix='/api/v1/knowledge', tags=['knowledge'])
+app.include_router(knowledge_documents.router, prefix='/api/v1/knowledge', tags=['knowledge-documents'])
 if not MINIMAL_IMAGE:
     app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 if not MINIMAL_IMAGE:

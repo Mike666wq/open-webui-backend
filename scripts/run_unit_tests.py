@@ -42,6 +42,7 @@ if str(TESTS_DIR) not in sys.path:
 RUNTIME_MODULES: tuple[str, ...] = (
     'test_knowledge_base_delete',
     'test_knowledge_directory_delete',
+    'test_knowledge_documents',
     'test_knowledge_file_limits',
     'test_lifespan_workers',
     'test_missing_rebase_routes',

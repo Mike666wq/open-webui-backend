@@ -1755,8 +1755,13 @@ async def process_file(
     reporting completion.
     """
     result = await index_file(request, form_data, user, db)
-    async with get_async_db() as session:
-        await Files.update_file_data_by_id(form_data.file_id, {'status': 'completed', 'error': None}, db=session)
+    from open_webui.utils.document_library import is_document_managed
+
+    if not await is_document_managed(form_data.file_id):
+        async with get_async_db() as session:
+            await Files.update_file_data_by_id(
+                form_data.file_id, {'status': 'completed', 'error': None}, db=session
+            )
     return result
 
 
@@ -1796,9 +1801,16 @@ async def index_file(
                 status_code=status.HTTP_409_CONFLICT,
                 detail='knowledge_import_scope_mismatch',
             )
+        collection_name = form_data.collection_name
+        doc_record = None
+        doc_version = None
         try:
             collection_name = form_data.collection_name
             file_collection_name = f'file-{file.id}'
+
+            from open_webui.utils import document_library
+
+            doc_record = await document_library.get_document_record(db, file.id)
 
             if collection_name is None:
                 collection_name = file_collection_name
@@ -1806,7 +1818,48 @@ async def index_file(
                 await _validate_collection_access([collection_name], user, access_type='write')
             collection_names = [collection_name]
 
-            if form_data.content:
+            if doc_record is not None:
+                resolved_doc = await document_library.resolve_current_content(file, db)
+                doc_content = resolved_doc['content']
+                doc_version = resolved_doc['version']
+                proof = document_library.get_trusted_document_index_proof()
+                if form_data.content is not None:
+                    if not document_library.trusted_document_index_valid(
+                        proof,
+                        file=file,
+                        form_data=form_data,
+                        collection_name=collection_name,
+                        doc_version=doc_version,
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={
+                                'code': 'document_managed',
+                                'message': 'Versioned documents update content through the document API; indexing cannot replace it.',
+                            },
+                        )
+                    text_content = form_data.content
+                else:
+                    text_content = doc_content
+                if collection_name == file_collection_name:
+                    try:
+                        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection_name)
+                    except Exception:
+                        pass
+                docs = [
+                    Document(
+                        page_content=text_content.replace('<br/>', '\n'),
+                        metadata={
+                            **filter_file_metadata(file.meta),
+                            'name': file.filename,
+                            'created_by': file.user_id,
+                            'file_id': file.id,
+                            'source': file.filename,
+                            'version': doc_version,
+                        },
+                    )
+                ]
+            elif form_data.content:
                 # Update the content in the file
                 # Usage: /files/{file_id}/data/content/update, /files/ (audio file upload pipeline)
 
@@ -1916,15 +1969,21 @@ async def index_file(
                 text_content = ' '.join([doc.page_content for doc in docs])
 
             log.debug('text_content: %s', text_content)
-            await Files.update_file_data_by_id(
-                file.id,
-                {'content': text_content},
-                db=db,
-            )
+            if doc_record is None:
+                await Files.update_file_data_by_id(
+                    file.id,
+                    {'content': text_content},
+                    db=db,
+                )
             hash = calculate_sha256_string(text_content)
 
             if config['rag.bypass_embedding_and_retrieval']:
-                await Files.update_file_hash_by_id(file.id, hash, db=db)
+                if doc_record is None:
+                    await Files.update_file_hash_by_id(file.id, hash, db=db)
+                else:
+                    await document_library.record_index_result_for_collection(
+                        file.id, collection_name, doc_version, 'completed'
+                    )
                 await publish_event(
                     request,
                     EVENTS.RETRIEVAL_CONTENT_PROCESSED,
@@ -1967,19 +2026,24 @@ async def index_file(
                     if result:
                         # Fresh session for the final update.
                         async with get_async_db() as session:
-                            # Import lease metadata is concurrently fenced by the
-                            # importer. A stale whole-meta merge could resurrect a
-                            # recovered lease, so never update it from retrieval.
-                            if not (file.meta or {}).get('knowledge_import_lifecycle'):
-                                await Files.update_file_metadata_by_id(
-                                    file.id,
-                                    {
-                                        'collection_name': collection_name,
-                                    },
-                                    db=session,
-                                )
+                            if doc_record is None:
+                                # Import lease metadata is concurrently fenced by the
+                                # importer. A stale whole-meta merge could resurrect a
+                                # recovered lease, so never update it from retrieval.
+                                if not (file.meta or {}).get('knowledge_import_lifecycle'):
+                                    await Files.update_file_metadata_by_id(
+                                        file.id,
+                                        {
+                                            'collection_name': collection_name,
+                                        },
+                                        db=session,
+                                    )
 
-                            await Files.update_file_hash_by_id(file.id, hash, db=session)
+                                await Files.update_file_hash_by_id(file.id, hash, db=session)
+                            else:
+                                await document_library.record_index_result_for_collection(
+                                    file.id, collection_name, doc_version, 'completed'
+                                )
 
                             await publish_event(
                                 request,
@@ -2001,17 +2065,27 @@ async def index_file(
                     raise e
 
         except Exception as e:
+            if isinstance(e, HTTPException) and isinstance(e.detail, dict) and e.detail.get('code') in (
+                'document_managed',
+                'document_version_conflict',
+            ):
+                raise
             log.exception(e)
             error = ERROR_MESSAGES.PANDOC_NOT_INSTALLED if 'No pandoc was found' in str(e) else str(e)
-            # Fresh session for error status update.
-            async with get_async_db() as session:
-                await Files.update_file_data_by_id(
-                    file.id,
-                    {'status': 'failed', 'error': error},
-                    db=session,
+            if doc_record is not None:
+                await document_library.record_index_result_for_collection(
+                    file.id, collection_name, doc_version, 'failed', error
                 )
-                # Clear the hash so the file can be re-uploaded after fixing the issue
-                await Files.update_file_hash_by_id(file.id, None, db=session)
+            else:
+                # Fresh session for error status update.
+                async with get_async_db() as session:
+                    await Files.update_file_data_by_id(
+                        file.id,
+                        {'status': 'failed', 'error': error},
+                        db=session,
+                    )
+                    # Clear the hash so the file can be re-uploaded after fixing the issue
+                    await Files.update_file_hash_by_id(file.id, None, db=session)
 
             await publish_event(
                 request,

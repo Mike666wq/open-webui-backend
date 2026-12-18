@@ -1,0 +1,179 @@
+"""Knowledge document APIs shared by the web editor and MCP tools."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from open_webui.constants import ERROR_MESSAGES
+from open_webui.internal.db import get_async_session
+from open_webui.models.access_grants import AccessGrants
+from open_webui.models.files import Files
+from open_webui.models.knowledge import Knowledges
+from open_webui.utils import document_library as documents
+from open_webui.utils.access_control.files import can_access_file_row
+from open_webui.utils.auth import get_verified_user
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter()
+
+
+class DocumentUpdateForm(BaseModel):
+    content: str
+    expected_version: str = Field(min_length=1, max_length=512)
+    request_id: str = Field(min_length=1, max_length=200)
+
+
+async def _get_knowledge_or_404(knowledge_id: str, db: AsyncSession):
+    knowledge = await Knowledges.get_knowledge_by_id(knowledge_id, db=db)
+    if not knowledge:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    if (knowledge.meta or {}).get('source') == 'external':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='External knowledge bases are read-only.')
+    return knowledge
+
+
+async def _check_knowledge_access(knowledge, user, permission: str, db: AsyncSession) -> None:
+    if user.role == 'admin' or knowledge.user_id == user.id:
+        return
+    allowed = await AccessGrants.has_access(
+        user_id=user.id,
+        resource_type='knowledge',
+        resource_id=knowledge.id,
+        permission=permission,
+        db=db,
+    )
+    if not allowed:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
+
+async def _get_linked_file_or_404(
+    knowledge_id: str,
+    file_id: str,
+    user,
+    permission: str,
+    db: AsyncSession,
+):
+    if not await Knowledges.has_file(knowledge_id, file_id, db=db):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    file = await Files.get_file_by_id(file_id, db=db)
+    if file is None or await documents.is_file_blocked(db, file_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    if not await can_access_file_row(file, user, permission, db=db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    return file
+
+
+def _mark_no_store(response: Response) -> None:
+    response.headers['Cache-Control'] = 'private, no-store'
+
+
+@router.get('/{knowledge_id}/documents/health')
+async def get_documents_health(
+    knowledge_id: str,
+    response: Response,
+    request: Request,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    knowledge = await _get_knowledge_or_404(knowledge_id, db)
+    await _check_knowledge_access(knowledge, user, 'read', db)
+    _mark_no_store(response)
+    return await documents.health_report(
+        db,
+        knowledge=knowledge,
+        user=user,
+        request=request,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get('/{knowledge_id}/documents/{file_id}/versions')
+async def get_document_versions(
+    knowledge_id: str,
+    file_id: str,
+    response: Response,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    knowledge = await _get_knowledge_or_404(knowledge_id, db)
+    await _check_knowledge_access(knowledge, user, 'read', db)
+    file = await _get_linked_file_or_404(knowledge_id, file_id, user, 'read', db)
+    _mark_no_store(response)
+    return await documents.list_versions(db, file=file, knowledge_id=knowledge.id)
+
+
+@router.get('/{knowledge_id}/documents/{file_id}/versions/{version}')
+async def get_document_version(
+    knowledge_id: str,
+    file_id: str,
+    version: str,
+    response: Response,
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    knowledge = await _get_knowledge_or_404(knowledge_id, db)
+    await _check_knowledge_access(knowledge, user, 'read', db)
+    file = await _get_linked_file_or_404(knowledge_id, file_id, user, 'read', db)
+    _mark_no_store(response)
+    return await documents.build_document_response(
+        db,
+        file=file,
+        knowledge_id=knowledge.id,
+        user=user,
+        request=request,
+        version=version,
+    )
+
+
+@router.get('/{knowledge_id}/documents/{file_id}')
+async def get_document(
+    knowledge_id: str,
+    file_id: str,
+    response: Response,
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    knowledge = await _get_knowledge_or_404(knowledge_id, db)
+    await _check_knowledge_access(knowledge, user, 'read', db)
+    file = await _get_linked_file_or_404(knowledge_id, file_id, user, 'read', db)
+    _mark_no_store(response)
+    return await documents.build_document_response(
+        db,
+        file=file,
+        knowledge_id=knowledge.id,
+        user=user,
+        request=request,
+    )
+
+
+@router.put('/{knowledge_id}/documents/{file_id}')
+async def put_document(
+    knowledge_id: str,
+    file_id: str,
+    form_data: DocumentUpdateForm,
+    response: Response,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    knowledge = await _get_knowledge_or_404(knowledge_id, db)
+    await _check_knowledge_access(knowledge, user, 'write', db)
+    file = await _get_linked_file_or_404(knowledge_id, file_id, user, 'write', db)
+    _mark_no_store(response)
+    return await documents.update_document(
+        db,
+        knowledge=knowledge,
+        file=file,
+        user=user,
+        content=form_data.content,
+        expected_version=form_data.expected_version,
+        request_id=form_data.request_id,
+        request=request,
+        background_tasks=background_tasks,
+    )

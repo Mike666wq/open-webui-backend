@@ -153,6 +153,16 @@ async def _write_index_state(
 
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.files import File
+    from open_webui.utils.document_library import sync_legacy_index_state
+
+    if await sync_legacy_index_state(
+        file_id,
+        knowledge_id=knowledge_id,
+        collection_name=collection_name,
+        state=state,
+        error=error,
+    ):
+        return
 
     async with get_async_db_context() as db:
         row = await db.get(File, file_id)

@@ -428,9 +428,12 @@ async def reindex_knowledge_files(
                                     file.id,
                                     e,
                                 )
-                                await Files.update_file_data_by_id(
-                                    file.id, {'content': file.data.get('content')}, db=db
-                                )
+                                from open_webui.utils.document_library import is_document_managed
+
+                                if not await is_document_managed(file.id, db=db):
+                                    await Files.update_file_data_by_id(
+                                        file.id, {'content': file.data.get('content')}, db=db
+                                    )
                                 if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
                                     await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
 
