@@ -38,6 +38,8 @@
 
 `/config` GET 返回可用性与有效上传限制；POST 仅管理员可修改录音限制和返回格式。原有 `/audio/transcriptions` 请求和返回保持兼容。任务只保存配置引用和端点指纹，不保存 Key。
 
+全局搜索（`GET /api/v1/search`）：已完成且属于当前用户的录音以独立 `kind=recording` 返回，匹配录音标题与原始 ASR 转写快照，直达链接为 `/notes/recordings?id=<recording_id>`（结果同时带 `recording_id` 字段），完整详情沿用仅所有者可读的 `GET /api/v1/recordings/{id}`。当录音自身命中时，搜索会省略其关联的转写笔记以避免重复；显式 `kind=note`、仅编辑笔记命中的内容以及分享给其他用户的笔记仍按笔记返回。关联笔记被回收后，录音原始转写快照仍可搜索。
+
 ## 验证与上线
 
 `python scripts/test_provider_runtime.py` 包含隔离数据库、真实 HTTP 模拟 ASR、文件校验、50分钟分段、手动恢复、权限、取消、说话人、原音频删除、整理稿及知识库权限测试。模拟服务不计费，也不证明真实模型的识别准确率。

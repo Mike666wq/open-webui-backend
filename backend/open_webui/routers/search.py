@@ -5,21 +5,28 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
+from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, RAG_FILE_CONTENT_SEARCH_MAX_CHARS
 from open_webui.internal.db import get_async_session, strip_nul_from_json
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.chats import Chat, chat_message_list, chat_search_content_query
 from open_webui.models.config import Config
+from open_webui.models.files import File
 from open_webui.models.folders import Folder, Folders
 from open_webui.models.groups import Groups
+from open_webui.models.knowledge import Knowledge, KnowledgeFile
 from open_webui.models.messages import Message
 from open_webui.models.notes import Note, PinnedNote, matching_page
+from open_webui.models.recordings import Recording
 from open_webui.models.shared_chats import SharedChat
 from open_webui.models.tags import resource_tag_filter
 from open_webui.models.users import User
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_verified_user
+from open_webui.utils.knowledge_import_lifecycle import META_KEY as IMPORT_META_KEY
+from open_webui.utils.knowledge_import_lifecycle import managed_file_visible_in_knowledge
+from open_webui.utils.resource_visibility import visible
 from pydantic import BaseModel, Field
 from sqlalchemy import BigInteger, and_, case, cast, func, literal, or_, select, text, union_all
 from sqlalchemy.exc import DBAPIError
@@ -32,7 +39,7 @@ PAGE_SIZE = 24
 
 class SearchResult(BaseModel):
     id: str
-    kind: Literal['chat', 'message', 'note']
+    kind: Literal['chat', 'message', 'note', 'recording', 'knowledge', 'knowledge_file']
     title: str
     context: str
     snippet: str
@@ -41,6 +48,9 @@ class SearchResult(BaseModel):
     updated_at: int
     shared: bool = False
     pinned: bool = False
+    knowledge_id: str | None = None
+    file_id: str | None = None
+    recording_id: str | None = None
     rank: int = Field(exclude=True, default=3)
 
 
@@ -123,6 +133,28 @@ def message_match_sql(table: str, dialect: str, key: str):
     return text(f'({legacy_match})')
 
 
+def recording_match_sql(dialect: str, key: str):
+    """Match the raw ASR transcript snapshot stored in recording.data.chunks."""
+    if dialect == 'sqlite':
+        source = "json_each(recording.data, '$.chunks') AS m"
+        chunk_text = "CASE WHEN m.type = 'object' AND json_type(m.value, '$.text') = 'text' THEN m.value ->> 'text' END"
+    else:
+        source = (
+            "json_array_elements(CASE WHEN json_typeof(recording.data->'chunks') = 'array' "
+            "THEN recording.data->'chunks' ELSE '[]'::json END) AS m"
+        )
+        chunk_text = "CASE WHEN json_typeof(m.value->'text') = 'string' THEN m.value->>'text' END"
+    return text(f"EXISTS (SELECT 1 FROM {source} WHERE lower({chunk_text}) LIKE :{key} ESCAPE '\\')")
+
+
+def recording_transcript(recording) -> str:
+    data = recording.data if isinstance(recording.data, dict) else {}
+    chunks = data.get('chunks') if isinstance(data.get('chunks'), list) else []
+    return '\n\n'.join(
+        chunk['text'] for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get('text'), str)
+    )
+
+
 async def search_workspace(  # noqa: C901 — keep permission scoping and source dispatch together
     db: AsyncSession,
     user,
@@ -131,7 +163,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
     sharing: str = 'all',
     scope: str = '',
     page: int = 1,
-    enabled: tuple[str, ...] = ('chat', 'message', 'note'),
+    enabled: tuple[str, ...] = ('chat', 'message', 'note', 'knowledge', 'knowledge_file'),
 ) -> SearchResponse:
     groups = [g.id for g in await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)]
     principal = or_(
@@ -244,7 +276,15 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             return owner != user.id
         return True
 
-    def apply_match(stmt, model, body=None):
+    can_read_knowledge = or_(
+        Knowledge.user_id == user.id,
+        AccessGrants.has_grant_expression(user.id, 'knowledge', Knowledge.id, 'read', groups),
+    )
+    if user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL:
+        can_read_knowledge = literal(True)
+
+    def apply_match(stmt, model, body=None, title=None):
+        title = model.title if title is None else title
         params = {}
         for index, term in enumerate(terms):
             key = f'search_{index}'
@@ -254,10 +294,24 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 if body is not None
                 else message_match_sql(model.__tablename__, dialect, key)
             )
-            stmt = stmt.where(or_(model.title.ilike(pattern(term), escape='\\'), content_match))
+            stmt = stmt.where(or_(title.ilike(pattern(term), escape='\\'), content_match))
         return stmt.params(**params)
 
-    def append_result(id, result_kind, title, context, content, url, updated, shared, pinned=False, rank=3):
+    def append_result(
+        id,
+        result_kind,
+        title,
+        context,
+        content,
+        url,
+        updated,
+        shared,
+        pinned=False,
+        rank=3,
+        knowledge_id=None,
+        file_id=None,
+        recording_id=None,
+    ):
         results.append(
             SearchResult(
                 id=id,
@@ -270,10 +324,20 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 updated_at=updated,
                 shared=shared,
                 pinned=bool(pinned),
+                knowledge_id=knowledge_id,
+                file_id=file_id,
+                recording_id=recording_id,
                 rank=rank,
             )
         )
 
+    recording_active = (
+        'recording' in enabled
+        and kind in ('all', 'recording')
+        and sharing != 'shared'
+        and not scope
+        and not chat_filtered
+    )
     sources = {}
     if 'chat' in enabled and kind in ('all', 'chat') and not scope.startswith('channel:'):
         shared_chats = []
@@ -338,6 +402,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             .exists()
         )
         stmt = select(Note, pinned, note_shared).where(
+            visible('note', Note.id),
             or_(
                 Note.user_id == user.id,
                 AccessGrants.has_grant_expression(user.id, 'note', Note.id, 'read', groups),
@@ -350,8 +415,115 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         stmt = apply_match(
             stmt, Note, func.coalesce(Note.data['search_text'].as_string(), Note.data['content']['md'].as_string())
         )
+        if recording_active:
+            # The raw recording snapshot supersedes its linked transcript note for
+            # owner-facing global results, keeping one match per recording while
+            # edited-only or shared notes remain searchable as notes.
+            rec_match = (
+                select(Recording.id)
+                .where(
+                    Recording.note_id == Note.id,
+                    Recording.user_id == user.id,
+                    Recording.state == 'completed',
+                    visible('recording', Recording.id),
+                )
+                .correlate(Note)
+            )
+            rec_params = {}
+            for index, term in enumerate(terms):
+                key = f'note_recording_{index}'
+                rec_params[key] = pattern(term)
+                rec_match = rec_match.where(
+                    or_(Recording.title.ilike(pattern(term), escape='\\'), recording_match_sql(dialect, key))
+                )
+            stmt = stmt.where(~and_(Note.user_id == user.id, rec_match.exists()))
+            if rec_params:
+                stmt = stmt.params(**rec_params)
         rank = title_rank(Note.title, query) if query else case((pinned, 0), else_=3)
         sources['note'] = (Note, stmt, rank, cast(Note.updated_at.op('/')(literal(1_000_000_000)), BigInteger))
+
+    if recording_active:
+        stmt = select(Recording).where(
+            Recording.user_id == user.id,
+            Recording.state == 'completed',
+            visible('recording', Recording.id),
+            sharing_filter(Recording.user_id),
+        )
+        rec_params = {}
+        for index, term in enumerate(terms):
+            key = f'search_recording_{index}'
+            rec_params[key] = pattern(term)
+            stmt = stmt.where(or_(Recording.title.ilike(pattern(term), escape='\\'), recording_match_sql(dialect, key)))
+        if rec_params:
+            stmt = stmt.params(**rec_params)
+        rank = title_rank(Recording.title, query) if query else literal(3)
+        sources['recording'] = (Recording, stmt, rank, func.coalesce(Recording.updated_at, 0))
+
+    if 'knowledge' in enabled and kind in ('all', 'knowledge') and not scope and not chat_filtered:
+        grant_exists = AccessGrants.has_grant_expression(user.id, 'knowledge', Knowledge.id, 'read', groups)
+        stmt = select(Knowledge, grant_exists.label('shared_grant')).where(
+            visible('knowledge', Knowledge.id),
+            can_read_knowledge,
+            sharing_filter(Knowledge.user_id),
+        )
+        stmt = apply_match(stmt, Knowledge, Knowledge.description, title=Knowledge.name)
+        rank = title_rank(Knowledge.name, query) if query else literal(3)
+        sources['knowledge'] = (Knowledge, stmt, rank, func.coalesce(Knowledge.updated_at, 0))
+
+    knowledge_files_query = None
+    if 'knowledge_file' in enabled and kind in ('all', 'knowledge_file') and not scope and not chat_filtered:
+        conditions = [
+            visible('file', File.id),
+            visible('knowledge_file', KnowledgeFile.id),
+            visible('knowledge', Knowledge.id),
+            or_(KnowledgeFile.directory_id.is_(None), visible('knowledge_directory', KnowledgeFile.directory_id)),
+            can_read_knowledge,
+            sharing_filter(Knowledge.user_id),
+            or_(
+                File.meta[IMPORT_META_KEY].as_string().is_(None),
+                and_(
+                    File.meta[IMPORT_META_KEY]['version'].as_integer() == 1,
+                    File.meta[IMPORT_META_KEY]['state'].as_string() == 'completed',
+                    File.meta[IMPORT_META_KEY]['knowledge_id'].as_string() == KnowledgeFile.knowledge_id,
+                    File.meta[IMPORT_META_KEY]['owner_id'].as_string() == File.user_id,
+                ),
+            ),
+        ]
+        if terms:
+            content_text = func.substr(File.data['content'].as_string(), 1, RAG_FILE_CONTENT_SEARCH_MAX_CHARS)
+            for term in terms:
+                conditions.append(
+                    or_(
+                        File.filename.ilike(pattern(term), escape='\\'),
+                        content_text.ilike(pattern(term), escape='\\'),
+                    )
+                )
+        file_rank = title_rank(File.filename, query) if query else literal(3)
+        updated_expr = func.coalesce(File.updated_at, KnowledgeFile.updated_at, 0)
+        knowledge_files_query = (
+            select(
+                KnowledgeFile.file_id.label('file_id'),
+                KnowledgeFile.knowledge_id.label('knowledge_id'),
+                file_rank.label('rank'),
+                updated_expr.label('updated_at'),
+                func.row_number()
+                .over(
+                    partition_by=KnowledgeFile.file_id,
+                    order_by=(
+                        case((Knowledge.user_id == user.id, 0), else_=1),
+                        func.coalesce(Knowledge.updated_at, 0).desc(),
+                        Knowledge.id.asc(),
+                        KnowledgeFile.id.asc(),
+                    ),
+                )
+                .label('row_num'),
+            )
+            .select_from(KnowledgeFile)
+            .join(Knowledge, Knowledge.id == KnowledgeFile.knowledge_id)
+            .join(File, File.id == KnowledgeFile.file_id)
+            .where(*conditions)
+            .subquery('search_knowledge_files')
+        )
 
     if 'message' in enabled and kind in ('all', 'message') and not scope.startswith('folder:') and not chat_filtered:
         ids = [scope.removeprefix('channel:')] if scope else list(channel_map)
@@ -366,23 +538,31 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             cast(Message.updated_at.op('/')(literal(1_000_000_000)), BigInteger),
         )
 
-    if not sources:
+    candidate_branches = [
+        stmt.with_only_columns(
+            literal(source).label('source'),
+            model.id.label('id'),
+            rank.label('rank'),
+            updated.label('updated_at'),
+            maintain_column_froms=True,
+        )
+        for source, (model, stmt, rank, updated) in sources.items()
+    ]
+    if knowledge_files_query is not None:
+        candidate_branches.append(
+            select(
+                literal('knowledge_file').label('source'),
+                knowledge_files_query.c.file_id.label('id'),
+                knowledge_files_query.c.rank.label('rank'),
+                knowledge_files_query.c.updated_at.label('updated_at'),
+            ).where(knowledge_files_query.c.row_num == 1)
+        )
+    if not candidate_branches:
         return SearchResponse(items=[], has_more=False, scopes=scopes, kinds=list(enabled))
 
     # Page one combined, permission-filtered ID query. Only hydrate the 24 visible
     # results, rather than repeatedly loading full conversation JSON while scrolling.
-    candidates = union_all(
-        *[
-            stmt.with_only_columns(
-                literal(source).label('source'),
-                model.id.label('id'),
-                rank.label('rank'),
-                updated.label('updated_at'),
-                maintain_column_froms=True,
-            )
-            for source, (model, stmt, rank, updated) in sources.items()
-        ]
-    ).subquery()
+    candidates = union_all(*candidate_branches).subquery()
     matches = (
         await db.execute(
             select(candidates)
@@ -399,6 +579,26 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         if ids:
             hydrated[source] = {row[0].id: row for row in (await db.execute(stmt.where(model.id.in_(ids)))).all()}
 
+    knowledge_files = {}
+    knowledge_file_ids = [match.id for match in matches if match.source == 'knowledge_file']
+    if knowledge_file_ids and knowledge_files_query is not None:
+        rows = await db.execute(
+            select(File, Knowledge)
+            .select_from(File)
+            .join(
+                knowledge_files_query,
+                and_(
+                    knowledge_files_query.c.file_id == File.id,
+                    knowledge_files_query.c.knowledge_id == Knowledge.id,
+                ),
+            )
+            .where(
+                knowledge_files_query.c.row_num == 1,
+                knowledge_files_query.c.file_id.in_(knowledge_file_ids),
+            )
+        )
+        knowledge_files = {row[0].id: row for row in rows.all()}
+
     chat_messages = {}
     if hydrated.get('chat'):
         rows = await db.execute(
@@ -412,6 +612,32 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             )
 
     for match in matches:
+        if match.source == 'knowledge_file':
+            row = knowledge_files.get(match.id)
+            if row is None:
+                continue
+            file_item, knowledge_item = row
+            if not managed_file_visible_in_knowledge(file_item, knowledge_item.id):
+                continue  # Invalid/incomplete managed imports fail closed.
+            data = file_item.data if isinstance(file_item.data, dict) else {}
+            content = data.get('content') if isinstance(data.get('content'), str) else ''
+            title = file_item.filename or (file_item.meta or {}).get('name') or 'Untitled'
+            is_shared = knowledge_item.user_id != user.id or file_item.user_id != user.id
+            append_result(
+                'knowledge_file:' + file_item.id,
+                'knowledge_file',
+                title,
+                knowledge_item.name or 'Knowledge file',
+                content,
+                '/workspace/knowledge/' + knowledge_item.id + '?' + urlencode({'file': file_item.id}),
+                match.updated_at,
+                is_shared,
+                False,
+                match.rank,
+                knowledge_id=knowledge_item.id,
+                file_id=file_item.id,
+            )
+            continue
         row = hydrated.get(match.source, {}).get(match.id)
         if row is None:
             continue  # Access may have been revoked between selecting IDs and hydrating.
@@ -463,6 +689,37 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 row[1],
                 match.rank,
             )
+        elif match.source == 'recording':
+            transcript = recording_transcript(item)
+            append_result(
+                'recording:' + item.id,
+                'recording',
+                item.title,
+                'Personal recording',
+                transcript,
+                '/notes/recordings?' + urlencode({'id': item.id}),
+                match.updated_at,
+                False,
+                False,
+                match.rank,
+                recording_id=item.id,
+            )
+        elif match.source == 'knowledge':
+            grant_shared = bool(row[1])
+            is_shared = item.user_id != user.id or grant_shared
+            append_result(
+                'knowledge:' + item.id,
+                'knowledge',
+                item.name,
+                'Shared knowledge' if is_shared else 'Personal knowledge',
+                item.description or '',
+                '/workspace/knowledge/' + item.id,
+                match.updated_at,
+                is_shared,
+                False,
+                match.rank,
+                knowledge_id=item.id,
+            )
         else:
             channel = channel_map[item.channel_id]
             url = '/channels/' + channel.id + '?' + urlencode({'thread': item.parent_id or item.id, 'message': item.id})
@@ -481,10 +738,10 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
     return SearchResponse(items=results, has_more=has_more, scopes=scopes, kinds=list(enabled))
 
 
-@router.get('', response_model=SearchResponse)
+@router.get('', response_model=SearchResponse, response_model_exclude_none=True)
 async def search(
     q: str = Query('', max_length=500),
-    kind: Literal['all', 'chat', 'message', 'note'] = 'all',
+    kind: Literal['all', 'chat', 'message', 'note', 'recording', 'knowledge', 'knowledge_file'] = 'all',
     sharing: Literal['all', 'mine', 'shared'] = 'all',
     scope: str = Query('', max_length=200),
     page: int = Query(1, ge=1, le=100_000),
@@ -498,6 +755,9 @@ async def search(
             user.role == 'admin' or await has_permission(user.id, 'features.' + feature, permissions, db=db)
         ):
             enabled.append(result_kind)
+            if result_kind == 'note':
+                enabled.append('recording')
+    enabled.extend(['knowledge', 'knowledge_file'])
     try:
         return await search_workspace(db, user, q, kind, sharing, scope, page, tuple(enabled))
     except DBAPIError as e:
