@@ -265,6 +265,18 @@ async def references(db, file_id, exclude=()):
         for parent in (await db.scalars(select(getattr(cls, field)).where(cls.file_id == file_id))).all():
             if (kind, parent) not in excluded:
                 refs.add((kind, parent))
+    from open_webui.models.knowledge_documents import KnowledgeDocumentAttachment
+
+    for parent in (
+        await db.scalars(
+            select(KnowledgeDocumentAttachment.file_id).where(
+                KnowledgeDocumentAttachment.target_file_id == file_id,
+                KnowledgeDocumentAttachment.file_id != file_id,
+            )
+        )
+    ).all():
+        if ('knowledge_document', parent) not in excluded:
+            refs.add(('knowledge_document', parent))
     for mapper in Base.registry.mappers:
         name, cls = mapper.local_table.name, mapper.class_
         if name not in ('chat', 'chat_message', 'shared_chat', 'note', 'model', 'folder', 'message'):
@@ -900,6 +912,13 @@ async def purge(db, row, kind, entry, checkpoint):
     from open_webui.models.chat_messages import ChatMessage
     from open_webui.models.channels import ChannelFile
     from open_webui.models.knowledge import KnowledgeFile, KnowledgeDirectory
+    from open_webui.models.knowledge_documents import (
+        KnowledgeDocument,
+        KnowledgeDocumentAttachment,
+        KnowledgeDocumentIndex,
+        KnowledgeDocumentUpdate,
+        KnowledgeDocumentVersion,
+    )
     from open_webui.models.notes import PinnedNote
     from open_webui.models.shared_chats import SharedChat
     if entry.type == 'channel_clear':
@@ -946,6 +965,18 @@ async def purge(db, row, kind, entry, checkpoint):
                 await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=row.knowledge_id, filter={'file_id': row.file_id})
             steps['vector'] = True
             await checkpoint(steps)
+        await db.execute(
+            delete(KnowledgeDocumentAttachment).where(
+                KnowledgeDocumentAttachment.file_id == row.file_id,
+                KnowledgeDocumentAttachment.knowledge_id == row.knowledge_id,
+            )
+        )
+        await db.execute(
+            delete(KnowledgeDocumentIndex).where(
+                KnowledgeDocumentIndex.file_id == row.file_id,
+                KnowledgeDocumentIndex.knowledge_id == row.knowledge_id,
+            )
+        )
     elif kind == 'file':
         if await purge_protections(db, row, 'file'):
             raise HTTPException(409, 'referenced')
@@ -975,6 +1006,21 @@ async def purge(db, row, kind, entry, checkpoint):
             await checkpoint(steps)
         for cls in (ChatFile, ChannelFile, KnowledgeFile):
             await db.execute(delete(cls).where(cls.file_id == row.id))
+        await db.execute(
+            delete(KnowledgeDocumentAttachment).where(
+                or_(
+                    KnowledgeDocumentAttachment.file_id == row.id,
+                    KnowledgeDocumentAttachment.target_file_id == row.id,
+                )
+            )
+        )
+        for cls in (
+            KnowledgeDocumentIndex,
+            KnowledgeDocumentUpdate,
+            KnowledgeDocumentVersion,
+            KnowledgeDocument,
+        ):
+            await db.execute(delete(cls).where(cls.file_id == row.id))
     elif kind == 'knowledge':
         from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
         if not steps.get('metadata_vector'):
@@ -999,6 +1045,10 @@ async def purge(db, row, kind, entry, checkpoint):
         # removing one knowledge base must not delete the connection itself.
         await db.execute(delete(KnowledgeFile).where(KnowledgeFile.knowledge_id == row.id))
         await db.execute(delete(KnowledgeDirectory).where(KnowledgeDirectory.knowledge_id == row.id))
+        await db.execute(
+            delete(KnowledgeDocumentAttachment).where(KnowledgeDocumentAttachment.knowledge_id == row.id)
+        )
+        await db.execute(delete(KnowledgeDocumentIndex).where(KnowledgeDocumentIndex.knowledge_id == row.id))
     elif kind == 'chat':
         from open_webui.models.automations import AutomationRun
         await db.execute(update(AutomationRun).where(AutomationRun.chat_id == row.id).values(chat_id=None))

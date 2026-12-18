@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import hashlib
+import io
 import logging
 import os
 import tempfile
@@ -777,6 +778,49 @@ async def get_file_data_content_by_id(
         )
 
 
+# Text formats whose stored original bytes can be replaced in place together
+# with the extracted/indexed text (kept in sync with open-webui-mcp editing).
+_TEXT_EDIT_EXTS = {
+    '.md', '.markdown', '.txt', '.text', '.rst', '.csv', '.tsv', '.json',
+    '.yaml', '.yml', '.xml', '.html', '.htm', '.css', '.js', '.ts', '.jsx',
+    '.tsx', '.py', '.c', '.h', '.cpp', '.hpp', '.java', '.go', '.rs', '.sh',
+    '.sql', '.log', '.ini', '.cfg', '.conf', '.toml', '.srt', '.vtt', '.tex',
+}
+
+
+async def _sync_text_file_original(db, file, content: str):
+    meta = file.meta or {}
+    filename = file.filename or meta.get('name') or ''
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = str(meta.get('content_type') or '').lower()
+    if not (ext in _TEXT_EDIT_EXTS or content_type.startswith('text/')):
+        return file
+    if not file.path:
+        return file
+    data = content.encode('utf-8')
+    if STORAGE_PROVIDER == 'local':
+        resolved = await asyncio.to_thread(Storage.get_file, file.path)
+
+        def _write():
+            directory = os.path.dirname(resolved) or '.'
+            os.makedirs(directory, exist_ok=True)
+            tmp = os.path.join(directory, f'.{os.path.basename(resolved)}.{uuid.uuid4().hex}.tmp')
+            with open(tmp, 'wb') as fh:
+                fh.write(data)
+            os.replace(tmp, resolved)
+
+        await asyncio.to_thread(_write)
+    else:
+        await asyncio.to_thread(Storage.upload_file, io.BytesIO(data), os.path.basename(file.path), {})
+    updated = await Files.update_file_metadata_by_id(
+        file.id,
+        {'size': len(data), 'file_hash': hashlib.sha256(data).hexdigest()},
+        db=db,
+    )
+    return updated or file
+
+
+
 # Update File Data Content By Id
 
 
@@ -803,6 +847,16 @@ async def update_file_data_content_by_id(
 
     if await _can_access_file(file, user, 'write', id, db=db):
         _mark_private_response(response, file)
+        from open_webui.utils.document_library import is_document_managed
+
+        if await is_document_managed(id, db=db):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    'code': 'document_managed',
+                    'message': 'Use PUT /api/v1/knowledge/{knowledge_id}/documents/{file_id} to edit this versioned document.',
+                },
+            )
         max_size = await Config.get('rag.file.max_size')
         if max_size and len(form_data.content.encode('utf-8')) > int(max_size) * 1024 * 1024:
             raise HTTPException(
@@ -816,12 +870,22 @@ async def update_file_data_content_by_id(
                 user=user,
                 db=db,
             )
-            file = await Files.get_file_by_id(id=id, db=db)
         except Exception as e:
             log.exception(e)
             log.error(f'Error processing file: {id}')
             raise HTTPException(
                 status_code=500, detail='Failed to process indexed text. Your changes were not fully indexed.'
+            ) from e
+        try:
+            # Keep the downloadable original bytes in sync with the edited text.
+            file = await _sync_text_file_original(db, file, form_data.content)
+            file = await Files.get_file_by_id(id=id, db=db)
+        except Exception as e:
+            log.exception(e)
+            log.error(f'Error syncing original file content: {id}')
+            raise HTTPException(
+                status_code=500,
+                detail='Indexed text was saved, but updating the original file failed. Retry saving to complete it.',
             ) from e
 
         # Propagate content change to all knowledge collections referencing
