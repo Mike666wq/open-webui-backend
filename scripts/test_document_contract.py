@@ -56,6 +56,44 @@ async def check(root: Path):
                 assert res.status_code == expected, (method, endpoint, res.status_code, res.text[:256])
                 return res.json()
 
+            from open_webui.models.notes import Notes, NoteForm
+            page = await Notes.insert_new_note(user.id, NoteForm(title='Reading', data={'content': {'md': md}}))
+            reading = '/api/v1/reading-progress'
+            file_progress = f'{reading}/file/{fid}'
+            note_progress = f'{reading}/note/{page.id}?page_id=main'
+            empty = {'progress': None, 'updated_at': 0}
+            initial = {'progress': 0.42, 'expected_updated_at': 0}
+            assert await request('GET', file_progress) == empty
+            await request('GET', file_progress + '?page_id=main', expected=422)
+            await request('PUT', file_progress, dict(initial, progress=1.01), expected=422)
+            await request('PUT', file_progress, dict(initial, content='private'), expected=422)
+            current = await request('PUT', file_progress, initial)
+            assert current['progress'] == 0.42 and current['updated_at'] > 0
+            await request('PUT', file_progress, initial, expected=409)
+            newer = dict(progress=0.72, expected_updated_at=current['updated_at'])
+            responses = await asyncio.gather(*(client.put(file_progress, json=newer) for _ in range(2)))
+            assert sorted(r.status_code for r in responses) == [200, 409]
+            latest = await request('GET', file_progress)
+            assert latest['updated_at'] > current['updated_at'] and latest['progress'] == 0.72
+            assert await request('GET', note_progress) == empty
+            await request('GET', f'{reading}/note/{page.id}?page_id=gone', expected=404)
+            assert (await request('PUT', note_progress, initial))['progress'] == 0.42
+            stranger = SimpleNamespace(id=str(uuid4()), role='user', name='Other')
+            app.dependency_overrides[get_verified_user] = lambda: stranger
+            await request('GET', file_progress, expected=404)
+            await request('PUT', file_progress, initial, expected=404)
+            stranger.role = 'admin'
+            assert await request('GET', file_progress) == empty
+            app.dependency_overrides[get_verified_user] = lambda: user
+            print('PASS reading: two writers, note page, file access and personal isolation')
+            shared = uploads / f'{fid}_demo.md'
+            other = await Files.insert_new_file(user.id, FileForm(
+                id=str(uuid4()), filename='legacy.md', path=str(shared),
+                data={'content': md}, meta={'name': 'legacy.md', 'content_type': 'text/markdown'},
+            ))
+            assert other
+            await request('POST', f'/api/v1/files/{fid}/data/content/update', {'content': 'unsafe'}, expected=409)
+            assert shared.read_bytes() == md.encode()
             first = await request('GET', route)
             assert first['content'] == md and first['filename'] == 'demo.md', first
             assert [(r['file_id'], r['status']) for r in first['attachments']] == [(image_id, 'ready')], first
@@ -64,6 +102,10 @@ async def check(root: Path):
             update = {'content': md + '\n新版\n', 'expected_version': first['version'], 'request_id': str(uuid4())}
             edited = await request('PUT', route, update)
             assert edited['version'] != first['version'] and edited['content'] == update['content'], edited
+            assert shared.read_bytes() == md.encode()
+            assert (await Files.get_file_by_id(other.id)).path == str(shared)
+            assert (await Files.get_file_by_id(fid)).path != str(shared)
+            print('PASS shared legacy path isolated on first edit')
             assert (await request('PUT', route, update))['version'] == edited['version']
             await request('PUT', route, dict(update, request_id=str(uuid4()), content='stale edit'), expected=409)
             assert (await request('GET', route))['content'] == update['content']

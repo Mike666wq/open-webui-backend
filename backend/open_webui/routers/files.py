@@ -847,9 +847,9 @@ async def update_file_data_content_by_id(
 
     if await _can_access_file(file, user, 'write', id, db=db):
         _mark_private_response(response, file)
-        from open_webui.utils.document_library import is_document_managed
+        from open_webui.utils.document_library import is_document_managed, shares_original_path
 
-        if await is_document_managed(id, db=db):
+        if await is_document_managed(id, db=db) or await shares_original_path(db, file):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
