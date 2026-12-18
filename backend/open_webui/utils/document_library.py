@@ -1078,14 +1078,27 @@ async def list_versions(db: AsyncSession, *, file, knowledge_id: str) -> dict[st
 # Original bytes writing
 
 
-async def _write_original_bytes(file, content: str) -> tuple[bytes | None, str | None]:
+async def shares_original_path(db: AsyncSession, file) -> bool:
+    """Include unlinked and recycled rows, which can still be restored later."""
+    if not file.path:
+        return False
+    table = File.__table__
+    return (await db.scalar(select(table.c.id).where(
+        table.c.path == file.path, table.c.id != file.id
+    ).limit(1))) is not None
+
+
+async def _write_original_bytes(file, content: str, *, separate: bool = False) -> tuple[bytes | None, str | None]:
     data = content.encode('utf-8')
     old_bytes = await get_original_bytes(file)
     meta = file.meta or {}
     filename = file.filename or meta.get('name') or file.id
     new_path: str | None = None
-    if not file.path:
-        storage_name = f'{file.id}_{filename}'
+    if separate or not file.path:
+        storage_name = f'{file.id}_{os.path.basename(filename)}'
+        if separate:
+            suffix = os.path.splitext(filename)[1][:16]
+            storage_name = f'{uuid.uuid4().hex}{suffix}'
         try:
             _, new_path = await asyncio.to_thread(
                 Storage.upload_file, io.BytesIO(data), storage_name, {'OpenWebUI-File-Id': file.id}
@@ -1345,15 +1358,22 @@ async def update_document(  # noqa: C901
         doc.updated_at = timestamp
 
         old_path = file_row.path
-        old_bytes, new_path = await _write_original_bytes(file, content)
+        separate = await shares_original_path(db, file_row)
+        old_bytes, new_path = await _write_original_bytes(file, content, separate=separate)
         if new_path and new_path != old_path:
             file_row.path = new_path
         try:
             await db.commit()
         except Exception:
             await db.rollback()
-            file_after_failure = await Files.get_file_by_id(file.id)
-            await _restore_original_bytes(file_after_failure or file, old_bytes, old_path)
+            if separate and new_path and new_path != old_path:
+                try:
+                    await asyncio.to_thread(Storage.delete_file, new_path)
+                except Exception:
+                    log.exception('Failed to discard isolated original for %s', file.id)
+            else:
+                file_after_failure = await Files.get_file_by_id(file.id)
+                await _restore_original_bytes(file_after_failure or file, old_bytes, old_path)
             raise
 
         refreshed = await Files.get_file_by_id(file.id, db=db)
