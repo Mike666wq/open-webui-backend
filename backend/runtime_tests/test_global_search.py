@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 from fastapi import FastAPI
-from open_webui.internal.db import get_async_db_context
+from open_webui.internal.db import async_engine, get_async_db_context
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.chats import Chat
 from open_webui.models.files import File
@@ -18,7 +18,7 @@ from open_webui.models.resources import ResourceEntry
 from open_webui.routers import knowledge_documents, search
 from open_webui.utils.auth import get_verified_user
 from open_webui.utils.knowledge_import_lifecycle import META_KEY, file_id_for
-from sqlalchemy import delete
+from sqlalchemy import delete, event
 
 
 class GlobalSearchTests(unittest.IsolatedAsyncioTestCase):
@@ -469,6 +469,34 @@ class GlobalSearchTests(unittest.IsolatedAsyncioTestCase):
             await db.commit()
         result = await self.search(q='managedtoken')
         self.assertNotIn('knowledge_file:' + file_id, [item['id'] for item in result['items']])
+
+    async def test_empty_query_quick_search_skips_content_scans_and_keeps_legacy_shape(self):
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(async_engine.sync_engine, 'before_cursor_execute', capture)
+        try:
+            result = await self.search(q='')
+        finally:
+            event.remove(async_engine.sync_engine, 'before_cursor_execute', capture)
+
+        self.assertTrue(result['items'])
+        sql = '\n'.join(statements).lower()
+        self.assertNotIn('substr(file.data', sql)
+        self.assertNotIn('json_each(recording.data', sql)
+        self.assertNotIn('file.filename like', sql)
+        self.assertLessEqual(len(statements), 30)
+
+        # Existing frontend requests still receive the unchanged envelope and item fields.
+        legacy = await self.search(q='existing chat', kind='chat')
+        self.assertEqual([item['kind'] for item in legacy['items']], ['chat'])
+        self.assertTrue({'items', 'has_more', 'scopes', 'kinds'} <= set(legacy))
+        self.assertTrue(
+            {'id', 'kind', 'title', 'context', 'snippet', 'preview', 'url', 'updated_at', 'shared', 'pinned'}
+            <= set(legacy['items'][0])
+        )
 
     async def test_pagination_is_stable_and_counts_unique_files(self):
         base = self.base + 100
