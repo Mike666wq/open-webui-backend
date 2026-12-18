@@ -222,6 +222,28 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     # Contract, original authority, attachments, history and restore
 
+    async def test_health_ignores_extracted_pdf_references_but_still_checks_originals(self):
+        kb = await self.create_kb()
+        base = f'/api/v1/knowledge/{kb.id}/documents'
+        extracted = 'Equation [x](y) and ![chart](chart.png)'
+        pdf = await self.add_file(
+            name='paper.pdf', raw=b'%PDF-1.7', indexed=extracted, mime='application/pdf', kb_id=kb.id
+        )
+        missing = await self.add_file(
+            name='missing.pdf', raw=b'', indexed=extracted, mime='application/pdf',
+            kb_id=kb.id, write_original=False,
+        )
+        markdown = await self.add_file(
+            name='paper.MD', raw=b'![chart](chart.png)', mime='text/plain', kb_id=kb.id
+        )
+        self.assertEqual((await self.request('GET', f'{base}/{pdf}'))['attachments'], [])
+        report = await self.request('GET', f'{base}/health')
+        self.assertEqual(report['total'], 2)
+        self.assertEqual(
+            {row['file_id']: [i['code'] for i in row['issues']] for row in report['items']},
+            {missing: ['original_missing'], markdown: ['attachment_missing']},
+        )
+
     async def test_document_contract_original_authority_attachments_history_restore(self):
         kb = await self.create_kb()
         docs_dir = await Knowledges.create_directory(kb.id, 'docs', self.owner.id)
