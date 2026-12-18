@@ -676,6 +676,16 @@ async def _build_knowledge_file_map(  # noqa: C901
     return _KnowledgeFileMap(directory_paths, files_by_path, source_dir)
 
 
+def _uses_markdown_references(file) -> bool:
+    # Extracted PDF/Office text often contains equations such as [x](y).
+    # These are not references in the source document.
+    suffix = Path(_filename(file)).suffix.lower()
+    mime = str((file.meta or {}).get('content_type') or '').split(';', 1)[0].strip().lower()
+    return suffix in {'.md', '.markdown', '.mdown', '.mkd', '.mdx'} or mime in {
+        'text/markdown', 'text/x-markdown', 'application/markdown',
+    }
+
+
 async def resolve_attachments(  # noqa: C901
     db: AsyncSession,
     *,
@@ -686,6 +696,8 @@ async def resolve_attachments(  # noqa: C901
     request=None,
     file_map: _KnowledgeFileMap | None = None,
 ) -> list[dict[str, Any]]:
+    if not _uses_markdown_references(file):
+        return []
     refs = parse_markdown_references(content)
     if not refs:
         return []
@@ -1405,6 +1417,10 @@ async def health_report(  # noqa: C901
         has_original = original_exists(file)
         if not has_original:
             issues.append({'code': 'original_missing', 'ref': _filename(file)})
+        if not _uses_markdown_references(file):
+            if issues:
+                items.append({'file_id': file.id, 'filename': _filename(file), 'issues': issues})
+            continue
         current = await resolve_current_content(file, db)
         source_dir = base_map.directory_paths.get(link_dirs.get(file.id) or '', [])
         file_map = _KnowledgeFileMap(base_map.directory_paths, base_map.files_by_path, source_dir)
