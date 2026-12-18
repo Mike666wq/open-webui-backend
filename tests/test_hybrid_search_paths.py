@@ -13,7 +13,8 @@ if not os.environ.get('DATA_DIR'):
     _RUNTIME_DIR = tempfile.mkdtemp(prefix='owui-hybrid-search-')
     os.environ['DATA_DIR'] = _RUNTIME_DIR
     os.environ.setdefault('DATABASE_URL', f'sqlite:///{Path(_RUNTIME_DIR) / "webui.db"}')
-os.environ.setdefault('WEBUI_SECRET_KEY', 'hybrid-search-test-secret')
+if not os.environ.get('WEBUI_SECRET_KEY'):
+    os.environ['WEBUI_SECRET_KEY'] = 'hybrid-search-test-secret'
 os.environ.pop('SERVICE_DISPATCH_MCP_URL', None)
 os.environ.pop('SERVICE_DISPATCH_MCP_TOKEN', None)
 if str(ROOT / 'backend') not in sys.path:
