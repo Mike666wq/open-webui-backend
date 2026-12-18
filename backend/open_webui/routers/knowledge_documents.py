@@ -7,11 +7,13 @@ from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.files import Files
-from open_webui.models.knowledge import Knowledges
+from open_webui.models.knowledge import Knowledge, KnowledgeFile, Knowledges
 from open_webui.utils import document_library as documents
 from open_webui.utils.access_control.files import can_access_file_row
 from open_webui.utils.auth import get_verified_user
+from open_webui.utils.resource_visibility import visible
 from pydantic import BaseModel, Field
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
@@ -25,6 +27,10 @@ class DocumentUpdateForm(BaseModel):
 
 async def _get_knowledge_or_404(knowledge_id: str, db: AsyncSession):
     knowledge = await Knowledges.get_knowledge_by_id(knowledge_id, db=db)
+    if knowledge and not await db.scalar(
+        select(Knowledge.id).where(Knowledge.id == knowledge_id, visible('knowledge', Knowledge.id))
+    ):
+        knowledge = None
     if not knowledge:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     if (knowledge.meta or {}).get('source') == 'external':
@@ -53,7 +59,15 @@ async def _get_linked_file_or_404(
     permission: str,
     db: AsyncSession,
 ):
-    if not await Knowledges.has_file(knowledge_id, file_id, db=db):
+    link_id = await db.scalar(
+        select(KnowledgeFile.id).where(
+            KnowledgeFile.knowledge_id == knowledge_id,
+            KnowledgeFile.file_id == file_id,
+            visible('knowledge_file', KnowledgeFile.id),
+            or_(KnowledgeFile.directory_id.is_(None), visible('knowledge_directory', KnowledgeFile.directory_id)),
+        )
+    )
+    if not link_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     file = await Files.get_file_by_id(file_id, db=db)
     if file is None or await documents.is_file_blocked(db, file_id):
