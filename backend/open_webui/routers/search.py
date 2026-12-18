@@ -18,6 +18,7 @@ from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledge, KnowledgeFile
 from open_webui.models.messages import Message
 from open_webui.models.notes import Note, PinnedNote, matching_page
+from open_webui.models.recordings import Recording
 from open_webui.models.shared_chats import SharedChat
 from open_webui.models.tags import resource_tag_filter
 from open_webui.models.users import User
@@ -38,7 +39,7 @@ PAGE_SIZE = 24
 
 class SearchResult(BaseModel):
     id: str
-    kind: Literal['chat', 'message', 'note', 'knowledge', 'knowledge_file']
+    kind: Literal['chat', 'message', 'note', 'recording', 'knowledge', 'knowledge_file']
     title: str
     context: str
     snippet: str
@@ -49,6 +50,7 @@ class SearchResult(BaseModel):
     pinned: bool = False
     knowledge_id: str | None = None
     file_id: str | None = None
+    recording_id: str | None = None
     rank: int = Field(exclude=True, default=3)
 
 
@@ -129,6 +131,28 @@ def message_match_sql(table: str, dialect: str, key: str):
             f"AND lower({row_content}) LIKE :{key} ESCAPE '\\')"
         )
     return text(f'({legacy_match})')
+
+
+def recording_match_sql(dialect: str, key: str):
+    """Match the raw ASR transcript snapshot stored in recording.data.chunks."""
+    if dialect == 'sqlite':
+        source = "json_each(recording.data, '$.chunks') AS m"
+        chunk_text = "CASE WHEN m.type = 'object' AND json_type(m.value, '$.text') = 'text' THEN m.value ->> 'text' END"
+    else:
+        source = (
+            "json_array_elements(CASE WHEN json_typeof(recording.data->'chunks') = 'array' "
+            "THEN recording.data->'chunks' ELSE '[]'::json END) AS m"
+        )
+        chunk_text = "CASE WHEN json_typeof(m.value->'text') = 'string' THEN m.value->>'text' END"
+    return text(f"EXISTS (SELECT 1 FROM {source} WHERE lower({chunk_text}) LIKE :{key} ESCAPE '\\')")
+
+
+def recording_transcript(recording) -> str:
+    data = recording.data if isinstance(recording.data, dict) else {}
+    chunks = data.get('chunks') if isinstance(data.get('chunks'), list) else []
+    return '\n\n'.join(
+        chunk['text'] for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get('text'), str)
+    )
 
 
 async def search_workspace(  # noqa: C901 — keep permission scoping and source dispatch together
@@ -286,6 +310,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         rank=3,
         knowledge_id=None,
         file_id=None,
+        recording_id=None,
     ):
         results.append(
             SearchResult(
@@ -301,10 +326,18 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 pinned=bool(pinned),
                 knowledge_id=knowledge_id,
                 file_id=file_id,
+                recording_id=recording_id,
                 rank=rank,
             )
         )
 
+    recording_active = (
+        'recording' in enabled
+        and kind in ('all', 'recording')
+        and sharing != 'shared'
+        and not scope
+        and not chat_filtered
+    )
     sources = {}
     if 'chat' in enabled and kind in ('all', 'chat') and not scope.startswith('channel:'):
         shared_chats = []
@@ -369,6 +402,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             .exists()
         )
         stmt = select(Note, pinned, note_shared).where(
+            visible('note', Note.id),
             or_(
                 Note.user_id == user.id,
                 AccessGrants.has_grant_expression(user.id, 'note', Note.id, 'read', groups),
@@ -381,8 +415,49 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
         stmt = apply_match(
             stmt, Note, func.coalesce(Note.data['search_text'].as_string(), Note.data['content']['md'].as_string())
         )
+        if recording_active:
+            # The raw recording snapshot supersedes its linked transcript note for
+            # owner-facing global results, keeping one match per recording while
+            # edited-only or shared notes remain searchable as notes.
+            rec_match = (
+                select(Recording.id)
+                .where(
+                    Recording.note_id == Note.id,
+                    Recording.user_id == user.id,
+                    Recording.state == 'completed',
+                    visible('recording', Recording.id),
+                )
+                .correlate(Note)
+            )
+            rec_params = {}
+            for index, term in enumerate(terms):
+                key = f'note_recording_{index}'
+                rec_params[key] = pattern(term)
+                rec_match = rec_match.where(
+                    or_(Recording.title.ilike(pattern(term), escape='\\'), recording_match_sql(dialect, key))
+                )
+            stmt = stmt.where(~and_(Note.user_id == user.id, rec_match.exists()))
+            if rec_params:
+                stmt = stmt.params(**rec_params)
         rank = title_rank(Note.title, query) if query else case((pinned, 0), else_=3)
         sources['note'] = (Note, stmt, rank, cast(Note.updated_at.op('/')(literal(1_000_000_000)), BigInteger))
+
+    if recording_active:
+        stmt = select(Recording).where(
+            Recording.user_id == user.id,
+            Recording.state == 'completed',
+            visible('recording', Recording.id),
+            sharing_filter(Recording.user_id),
+        )
+        rec_params = {}
+        for index, term in enumerate(terms):
+            key = f'search_recording_{index}'
+            rec_params[key] = pattern(term)
+            stmt = stmt.where(or_(Recording.title.ilike(pattern(term), escape='\\'), recording_match_sql(dialect, key)))
+        if rec_params:
+            stmt = stmt.params(**rec_params)
+        rank = title_rank(Recording.title, query) if query else literal(3)
+        sources['recording'] = (Recording, stmt, rank, func.coalesce(Recording.updated_at, 0))
 
     if 'knowledge' in enabled and kind in ('all', 'knowledge') and not scope and not chat_filtered:
         grant_exists = AccessGrants.has_grant_expression(user.id, 'knowledge', Knowledge.id, 'read', groups)
@@ -614,6 +689,21 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 row[1],
                 match.rank,
             )
+        elif match.source == 'recording':
+            transcript = recording_transcript(item)
+            append_result(
+                'recording:' + item.id,
+                'recording',
+                item.title,
+                'Personal recording',
+                transcript,
+                '/notes/recordings?' + urlencode({'id': item.id}),
+                match.updated_at,
+                False,
+                False,
+                match.rank,
+                recording_id=item.id,
+            )
         elif match.source == 'knowledge':
             grant_shared = bool(row[1])
             is_shared = item.user_id != user.id or grant_shared
@@ -651,7 +741,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
 @router.get('', response_model=SearchResponse, response_model_exclude_none=True)
 async def search(
     q: str = Query('', max_length=500),
-    kind: Literal['all', 'chat', 'message', 'note', 'knowledge', 'knowledge_file'] = 'all',
+    kind: Literal['all', 'chat', 'message', 'note', 'recording', 'knowledge', 'knowledge_file'] = 'all',
     sharing: Literal['all', 'mine', 'shared'] = 'all',
     scope: str = Query('', max_length=200),
     page: int = Query(1, ge=1, le=100_000),
@@ -665,6 +755,8 @@ async def search(
             user.role == 'admin' or await has_permission(user.id, 'features.' + feature, permissions, db=db)
         ):
             enabled.append(result_kind)
+            if result_kind == 'note':
+                enabled.append('recording')
     enabled.extend(['knowledge', 'knowledge_file'])
     try:
         return await search_workspace(db, user, q, kind, sharing, scope, page, tuple(enabled))
