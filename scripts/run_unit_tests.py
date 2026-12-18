@@ -40,6 +40,7 @@ if str(TESTS_DIR) not in sys.path:
 
 # Modules that import the application (and therefore need the runtime image).
 RUNTIME_MODULES: tuple[str, ...] = (
+    'test_hybrid_search_paths',
     'test_knowledge_base_delete',
     'test_knowledge_directory_delete',
     'test_knowledge_documents',

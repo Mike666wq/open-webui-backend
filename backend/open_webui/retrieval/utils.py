@@ -514,66 +514,69 @@ async def query_doc_with_hybrid_search(
         if native_result is not None:
             return native_result
 
-    if collection_result is None:
-        collection_result = await ASYNC_VECTOR_DB_CLIENT.get(collection_name=collection_name)
-
-    # First check if collection_result has the required attributes
-    if (
-        not collection_result
-        or not hasattr(collection_result, 'documents')
-        or not hasattr(collection_result, 'metadatas')
-    ):
-        log.warning(f'query_doc_with_hybrid_search:no_docs {collection_name}')
-        return {'documents': [], 'metadatas': [], 'distances': []}
-
-    # Now safely check the documents content after confirming attributes exist
-    if not collection_result.documents or len(collection_result.documents) == 0 or not collection_result.documents[0]:
-        log.warning(f'query_doc_with_hybrid_search:no_docs {collection_name}')
-        return {'documents': [], 'metadatas': [], 'distances': []}
-
-    log.debug('query_doc_with_hybrid_search:doc %s', collection_name)
-
-    original_texts = collection_result.documents[0]
-    bm25_metadatas = [
-        {**meta, CHUNK_HASH_KEY: _content_hash(original_texts[idx])}
-        for idx, meta in enumerate(collection_result.metadatas[0])
-    ]
-
-    bm25_texts = get_enriched_texts(collection_result) if enable_enriched_texts else original_texts
-
-    from rank_bm25 import BM25Okapi
-
-    bm25_retriever = BM25Retriever(
-        docs=[Document(page_content=text, metadata=meta) for text, meta in zip(bm25_texts, bm25_metadatas)],
-        vectorizer=BM25Okapi([text.split() for text in bm25_texts]),
-        k=k,
-    )
-
     vector_search_retriever = VectorSearchRetriever(
         collection_name=collection_name,
         embedding_function=embedding_function,
         top_k=k,
     )
 
-    # Use CHUNK_HASH_KEY for dedup so enriched BM25 texts don't defeat RRF
     if hybrid_bm25_weight <= 0:
+        # Vector-only hybrid mode: BM25 is not part of the ensemble, so avoid
+        # fetching the whole collection and building an unused BM25 index.
         ensemble_retriever = EnsembleRetriever(
             retrievers=[vector_search_retriever],
             weights=[1.0],
             id_key=CHUNK_HASH_KEY,
         )
-    elif hybrid_bm25_weight >= 1:
-        ensemble_retriever = EnsembleRetriever(
-            retrievers=[bm25_retriever],
-            weights=[1.0],
-            id_key=CHUNK_HASH_KEY,
-        )
     else:
-        ensemble_retriever = EnsembleRetriever(
-            retrievers=[bm25_retriever, vector_search_retriever],
-            weights=[hybrid_bm25_weight, 1.0 - hybrid_bm25_weight],
-            id_key=CHUNK_HASH_KEY,
+        if collection_result is None:
+            collection_result = await ASYNC_VECTOR_DB_CLIENT.get(collection_name=collection_name)
+
+        # First check if collection_result has the required attributes
+        if (
+            not collection_result
+            or not hasattr(collection_result, 'documents')
+            or not hasattr(collection_result, 'metadatas')
+        ):
+            log.warning(f'query_doc_with_hybrid_search:no_docs {collection_name}')
+            return {'documents': [], 'metadatas': [], 'distances': []}
+
+        # Now safely check the documents content after confirming attributes exist
+        if not collection_result.documents or len(collection_result.documents) == 0 or not collection_result.documents[0]:
+            log.warning(f'query_doc_with_hybrid_search:no_docs {collection_name}')
+            return {'documents': [], 'metadatas': [], 'distances': []}
+
+        log.debug('query_doc_with_hybrid_search:doc %s', collection_name)
+
+        original_texts = collection_result.documents[0]
+        bm25_metadatas = [
+            {**meta, CHUNK_HASH_KEY: _content_hash(original_texts[idx])}
+            for idx, meta in enumerate(collection_result.metadatas[0])
+        ]
+
+        bm25_texts = get_enriched_texts(collection_result) if enable_enriched_texts else original_texts
+
+        from rank_bm25 import BM25Okapi
+
+        bm25_retriever = BM25Retriever(
+            docs=[Document(page_content=text, metadata=meta) for text, meta in zip(bm25_texts, bm25_metadatas)],
+            vectorizer=BM25Okapi([text.split() for text in bm25_texts]),
+            k=k,
         )
+
+        # Use CHUNK_HASH_KEY for dedup so enriched BM25 texts don't defeat RRF
+        if hybrid_bm25_weight >= 1:
+            ensemble_retriever = EnsembleRetriever(
+                retrievers=[bm25_retriever],
+                weights=[1.0],
+                id_key=CHUNK_HASH_KEY,
+            )
+        else:
+            ensemble_retriever = EnsembleRetriever(
+                retrievers=[bm25_retriever, vector_search_retriever],
+                weights=[hybrid_bm25_weight, 1.0 - hybrid_bm25_weight],
+                id_key=CHUNK_HASH_KEY,
+            )
 
     compressor = RerankCompressor(
         embedding_function=embedding_function,
@@ -700,6 +703,7 @@ async def query_collection(
     embedding_function,
     k: int,
     user: UserModel | None = None,
+    hybrid_search: bool | None = None,
 ) -> dict:
     config = await Config.get_many(
         'rag.enable_hybrid_search',
@@ -709,8 +713,9 @@ async def query_collection(
         'rag.hybrid_bm25_weight',
         'rag.enable_hybrid_search_enriched_texts',
     )
-    # When request is provided, try hybrid search + reranking if enabled
-    if request and config.get('rag.enable_hybrid_search'):
+    # When request is provided, try hybrid search + reranking if enabled,
+    # unless the caller explicitly opted out (e.g. POST /query/collection hybrid=false).
+    if request and config.get('rag.enable_hybrid_search') and hybrid_search is not False:
         try:
             reranking_function = (
                 (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
@@ -822,21 +827,25 @@ async def query_collection_with_hybrid_search(
         if native_task_results and all(result is not None for result in native_task_results):
             return merge_and_sort_query_results(native_task_results, k=k)
 
-    # Fetch collections concurrently once, then reuse the results across queries and documents.
-    log.debug(
-        'query_collection_with_hybrid_search: prefetching %d collections',
-        len(collection_names),
-    )
+    vector_only = hybrid_bm25_weight <= 0
+    if vector_only:
+        collection_results = {}
+    else:
+        # Fetch collections concurrently once, then reuse the results across queries and documents.
+        log.debug(
+            'query_collection_with_hybrid_search: prefetching %d collections',
+            len(collection_names),
+        )
 
-    async def _fetch_collection(name: str):
-        try:
-            return name, await ASYNC_VECTOR_DB_CLIENT.get(collection_name=name)
-        except Exception as e:
-            log.exception(f'Failed to fetch collection {name}: {e}')
-            failed_collection_names.add(name)
-            return name, None
+        async def _fetch_collection(name: str):
+            try:
+                return name, await ASYNC_VECTOR_DB_CLIENT.get(collection_name=name)
+            except Exception as e:
+                log.exception(f'Failed to fetch collection {name}: {e}')
+                failed_collection_names.add(name)
+                return name, None
 
-    collection_results = dict(await asyncio.gather(*(_fetch_collection(name) for name in collection_names)))
+        collection_results = dict(await asyncio.gather(*(_fetch_collection(name) for name in collection_names)))
 
     log.info('Starting hybrid search for %s queries in %s collections...', len(queries), len(collection_names))
 
@@ -844,7 +853,7 @@ async def query_collection_with_hybrid_search(
         try:
             result = await query_doc_with_hybrid_search(
                 collection_name=collection_name,
-                collection_result=collection_results[collection_name],
+                collection_result=collection_results.get(collection_name),
                 query=query,
                 embedding_function=embedding_function,
                 k=k,
@@ -864,7 +873,7 @@ async def query_collection_with_hybrid_search(
     tasks = [
         (collection_name, query)
         for collection_name in collection_names
-        if collection_results[collection_name] is not None
+        if vector_only or collection_results.get(collection_name) is not None
         for query in queries
     ]
 
