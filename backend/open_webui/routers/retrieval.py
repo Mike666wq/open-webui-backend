@@ -3128,6 +3128,7 @@ async def query_collection_handler(
                 ),
                 k=form_data.k if form_data.k else config['rag.top_k'],
                 user=user,
+                hybrid_search=False,
             )
 
     except HTTPException:
