@@ -1,6 +1,6 @@
 import logging
+from math import isfinite
 from typing import List, Optional, Tuple
-from urllib.parse import quote
 
 import requests
 from open_webui.env import ENABLE_FORWARD_USER_INFO_HEADERS, REQUESTS_VERIFY
@@ -24,6 +24,8 @@ class ExternalReranker(BaseReranker):
         self.timeout = timeout
 
     def predict(self, sentences: List[Tuple[str, str]], user=None) -> Optional[List[float]]:
+        if not sentences:
+            return []
         query = sentences[0][0]
         docs = [i[1] for i in sentences]
 
@@ -35,8 +37,6 @@ class ExternalReranker(BaseReranker):
         }
 
         try:
-            log.info('ExternalReranker:predict:model %s', self.model)
-
             headers = {
                 'Content-Type': 'application/json',
                 'Authorization': f'Bearer {self.api_key}',
@@ -54,14 +54,20 @@ class ExternalReranker(BaseReranker):
             )
 
             r.raise_for_status()
-            data = r.json()
+            results = r.json()['results']
+            if not isinstance(results, list) or len(results) != len(docs):
+                raise ValueError('Incomplete reranking results')
 
-            if 'results' in data:
-                sorted_results = sorted(data['results'], key=lambda x: x['index'])
-                return [result['relevance_score'] for result in sorted_results]
-            else:
-                log.error('No results found in external reranking response')
-                return None
+            scores = {}
+            for result in results:
+                index = result['index']
+                score = result['relevance_score']
+                if type(index) is not int or not 0 <= index < len(docs) or index in scores:
+                    raise ValueError('Invalid reranking index')
+                if type(score) not in (int, float) or not isfinite(score):
+                    raise ValueError('Invalid reranking score')
+                scores[index] = float(score)
+            return [scores[i] for i in range(len(docs))]
 
         except Exception as e:
             log.error('Error in external reranking: %s', type(e).__name__)

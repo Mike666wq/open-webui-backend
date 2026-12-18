@@ -1859,6 +1859,27 @@ def cosine_similarity(query, documents) -> np.ndarray:
     return documents @ query
 
 
+def _normalize_scores(scores: Any, count: int) -> Optional[list[float]]:
+    """Return finite Python floats in document order, or None when unusable."""
+    if isinstance(scores, np.ndarray):
+        if scores.ndim != 1:
+            return None
+        scores = scores.tolist()
+    elif hasattr(scores, 'tolist'):
+        scores = scores.tolist()
+    if not isinstance(scores, (list, tuple)) or len(scores) != count:
+        return None
+    normalized = []
+    for score in scores:
+        if isinstance(score, bool) or not isinstance(score, (int, float, np.integer, np.floating)):
+            return None
+        value = float(score)
+        if not np.isfinite(value):
+            return None
+        normalized.append(value)
+    return normalized
+
+
 class RerankCompressor(BaseDocumentCompressor):
     embedding_function: Any
     top_n: int
@@ -1894,45 +1915,33 @@ class RerankCompressor(BaseDocumentCompressor):
         query: str,
         callbacks: Callbacks | None = None,
     ) -> Sequence[Document]:
-        if not documents:
+        if not documents or self.top_n <= 0:
             return []
-        reranking = self.reranking_function is not None
 
         scores = None
-        if reranking:
-            scores = await asyncio.to_thread(self.reranking_function, query, documents)
-        else:
+        if self.reranking_function is not None:
+            raw_scores = await asyncio.to_thread(self.reranking_function, query, documents)
+            scores = _normalize_scores(raw_scores, len(documents))
+            if scores is None:
+                log.warning('Reranker returned no scores, using cosine similarity.')
+
+        if scores is None:
             query_embedding = await self.embedding_function(query, await Config.get('rag.embedding_query_prefix'))
             doc_texts = [doc.page_content for doc in documents]
             document_embedding = await self.embedding_function(
                 doc_texts, await Config.get('rag.embedding_content_prefix')
             )
-            scores = cosine_similarity(query_embedding, document_embedding)
+            scores = cosine_similarity(query_embedding, document_embedding).tolist()
 
-        if scores is not None:
-            docs_with_scores = list(
-                zip(
-                    documents,
-                    scores.tolist() if not isinstance(scores, list) else scores,
-                )
-            )
-            if self.r_score:
-                docs_with_scores = [(d, s) for d, s in docs_with_scores if s >= self.r_score]
+        docs_with_scores = zip(documents, scores)
+        if self.r_score:
+            docs_with_scores = [(d, s) for d, s in docs_with_scores if s >= self.r_score]
 
-            result = sorted(docs_with_scores, key=operator.itemgetter(1), reverse=True)
-            final_results = []
-            for doc, doc_score in result[: self.top_n]:
-                metadata = doc.metadata
-                metadata['score'] = doc_score
-                doc = Document(
-                    page_content=doc.page_content,
-                    metadata=metadata,
-                )
-                final_results.append(doc)
-            return final_results
-        else:
-            log.warning('No valid scores found, check your reranking function. Returning original documents.')
-            return documents
+        result = sorted(docs_with_scores, key=operator.itemgetter(1), reverse=True)
+        return [
+            Document(page_content=doc.page_content, metadata={**doc.metadata, 'score': score})
+            for doc, score in result[: self.top_n]
+        ]
 
 
 TIKTOKEN_DISALLOWED_SPECIAL = ()
