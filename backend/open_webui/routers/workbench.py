@@ -36,6 +36,7 @@ from open_webui.utils.workbench import (
     TRANSCRIPTION_CONFIG_KEYS,
     build_overview_payload,
     build_settings_summary,
+    strip_markdown_excerpt,
     validate_retrieval_patch,
     validate_transcription_patch,
 )
@@ -92,7 +93,7 @@ async def _load_notes_for_overview(user, db: AsyncSession) -> tuple[list[dict[st
     except HTTPException:
         return [], 0
 
-    all_notes = await Notes.get_notes_by_user_id(user.id, 'read', skip=None, limit=50, db=db)
+    all_notes = await Notes.get_notes_by_user_id(user.id, 'read', skip=None, limit=None, db=db)
     pinned_ids = await Notes.get_pinned_note_ids(user.id, db=db)
     tags_by_note = (
         await Tags.get_tags_by_resources('note', [note.id for note in all_notes], db=db)
@@ -113,7 +114,7 @@ async def _load_notes_for_overview(user, db: AsyncSession) -> tuple[list[dict[st
             {
                 'id': note.id,
                 'title': note.title,
-                'excerpt': content_md[:180].strip(),
+                'excerpt': strip_markdown_excerpt(content_md, 180),
                 'is_pinned': note.id in pinned_ids,
                 'updated_at': note.updated_at,
                 'created_at': note.created_at,
