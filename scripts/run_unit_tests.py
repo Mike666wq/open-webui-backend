@@ -52,6 +52,7 @@ RUNTIME_MODULES: tuple[str, ...] = (
     'test_recycle_task_retry',
     'test_service_dispatch',
     'test_unified_model_connections',
+    'test_workbench_api',
 )
 
 

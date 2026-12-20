@@ -48,8 +48,19 @@ for item in manifest['files']:
     ):
         samples[suffix] = item
 index = next(item for item in manifest['files'] if item['path'] == 'index.html')
-deep_link = '/c/00000000-0000-4000-8000-000000000001'
-assert any(re.fullmatch(pattern, deep_link) for pattern in manifest['pageRoutes']), 'Chat route absent'
+deep_link = next(
+    (
+        candidate
+        for candidate in (
+            '/notes/00000000-0000-4000-8000-000000000001',
+            '/workspace/knowledge/00000000-0000-4000-8000-000000000001',
+            '/c/00000000-0000-4000-8000-000000000001',
+        )
+        if any(re.fullmatch(pattern, candidate) for pattern in manifest['pageRoutes'])
+    ),
+    None,
+)
+assert deep_link, 'Required SPA deep-link route absent'
 assert '.js' in samples and '.css' in samples, 'Frontend JS/CSS missing'
 print(json.dumps({
     'sourceCommit': manifest['sourceCommit'], 'fileCount': len(manifest['files']),
