@@ -17,6 +17,7 @@ build_overview_payload = MOD.build_overview_payload
 build_settings_summary = MOD.build_settings_summary
 mask_secret = MOD.mask_secret
 normalize_service_phase = MOD.normalize_service_phase
+strip_markdown_excerpt = MOD.strip_markdown_excerpt
 validate_retrieval_patch = MOD.validate_retrieval_patch
 validate_transcription_patch = MOD.validate_transcription_patch
 
@@ -177,6 +178,98 @@ class WorkbenchHelpersTest(unittest.TestCase):
     def test_workbench_router_mounted_unconditionally(self):
         main_src = (ROOT / 'backend/open_webui/main.py').read_text()
         self.assertIn("app.include_router(workbench.router, prefix='/api/v1/workbench', tags=['workbench'])", main_src)
+
+    def test_nested_service_dispatch_and_public_connection_shapes(self):
+        summary = build_settings_summary(
+            retrieval_cfg={},
+            transcription_cfg={},
+            service_config={
+                'mcp': {'url': 'http://magpie:3425/mcp', 'token_configured': True},
+                'services': [
+                    {'id': 'embedding', 'name': 'Embedding', 'kind': 'embedding', 'mcp_model': 'emb'},
+                    {'id': 'asr', 'name': 'ASR', 'kind': 'asr', 'mcp_model': 'asr'},
+                ],
+            },
+            service_status={
+                'mcp': {'configured': True, 'reachable': True, 'error': None},
+                'services': [
+                    {
+                        'id': 'embedding',
+                        'status': {'state': 'running', 'idle_remaining_seconds': 120},
+                        'endpoint': {'reachable': True, 'status': 200},
+                    },
+                    {
+                        'id': 'asr',
+                        'status': {'state': 'unknown'},
+                        'endpoint': {'reachable': False, 'status': 503},
+                    },
+                ],
+            },
+            media_assignments=[],
+            providers=[
+                {
+                    'id': 'conn-pub',
+                    'name': 'Public Provider',
+                    'protocol': 'openai-compatible',
+                    'is_enabled': False,
+                    'config': {'base_url': 'http://192.168.31.203:1234/v1'},
+                    'models': [
+                        {'id': 'm1', 'upstream_id': 'qwen3', 'name': 'Qwen 3', 'enabled': True, 'latency_ms': 42}
+                    ],
+                }
+            ],
+        )
+        items = {s['id']: s for s in summary['services']['items']}
+        self.assertEqual(items['embedding']['phase'], 'online')
+        self.assertEqual(items['embedding']['idle_remaining_seconds'], 120)
+        self.assertEqual(items['embedding']['endpoint_status'], 200)
+        self.assertEqual(items['asr']['phase'], 'offline')
+        self.assertEqual(items['asr']['endpoint_status'], 503)
+
+        conn = summary['models']['connections'][0]
+        self.assertEqual(conn['family'], 'openai-compatible')
+        self.assertEqual(conn['base_url'], 'http://192.168.31.203:1234/v1')
+        self.assertFalse(conn['enabled'])
+        self.assertEqual(len(conn['models']), 1)
+        self.assertEqual(conn['models'][0]['upstream_id'], 'qwen3')
+
+        ov = build_overview_payload(
+            notes=[],
+            knowledge_bases=[],
+            recordings=[],
+            recycle_count=0,
+            services_status={
+                'services': [
+                    {'id': 'embedding', 'name': 'Embedding', 'status': {'state': 'ready'}, 'endpoint': {'reachable': True}},
+                    {'id': 'asr', 'name': 'ASR', 'status': {'state': 'unknown'}, 'endpoint': {'reachable': False}},
+                ]
+            },
+            user_info={'id': 'u1', 'name': 'Admin', 'role': 'admin'},
+            minimal_mode=True,
+        )
+        ov_svc = {s['id']: s['phase'] for s in ov['services_health']}
+        self.assertEqual(ov_svc, {'embedding': 'online', 'asr': 'offline'})
+
+    def test_strip_markdown_excerpt(self):
+        raw = (
+            "# 单片机期末复习笔记\n"
+            "> 依据：课程资料 [串口文档](https://example.com/uart)\n"
+            "| 术语 | 含义 |\n"
+            "| --- | --- |\n"
+            "| SCON | 串口控制寄存器 |\n"
+            "![diagram](data:image/png;base64,AAAAABBBBBCCCCC)\n"
+            "**重点**：`波特率` 9600。"
+        )
+        out = strip_markdown_excerpt(raw, 180)
+        self.assertNotIn('#', out)
+        self.assertNotIn('>', out)
+        self.assertNotIn('|', out)
+        self.assertNotIn('---', out)
+        self.assertNotIn('data:image', out)
+        self.assertIn('单片机期末复习笔记', out)
+        self.assertIn('串口文档', out)
+        self.assertIn('SCON', out)
+        self.assertIn('波特率', out)
 
 
 if __name__ == '__main__':

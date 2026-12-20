@@ -6,6 +6,7 @@ it can be unit-tested directly inside the lightweight ``--layer checks`` suite.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Canonical configuration keys grouped by the single-source-of-truth view.
@@ -72,6 +73,73 @@ def normalize_service_phase(raw_phase: Any) -> str:
     if value in ('error', 'failed', 'degraded'):
         return 'error'
     return 'unknown'
+
+
+def _extract_service_live(live: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize both flat and nested ``service_dispatch.get_dispatch_status()`` entries."""
+    data = live if isinstance(live, dict) else {}
+    st = data.get('status') if isinstance(data.get('status'), dict) else {}
+    ep = data.get('endpoint') if isinstance(data.get('endpoint'), dict) else {}
+
+    raw_state = st.get('phase') or st.get('state') or data.get('phase') or data.get('state') or ''
+    phase = normalize_service_phase(raw_state)
+    endpoint_reachable = ep.get('reachable', data.get('endpoint_reachable'))
+    if phase == 'unknown':
+        if endpoint_reachable is True:
+            phase = 'online'
+        elif endpoint_reachable is False:
+            phase = 'offline'
+
+    return {
+        'phase': phase,
+        'raw_state': str(raw_state or phase or 'unknown'),
+        'endpoint_reachable': endpoint_reachable,
+        'endpoint_status': ep.get('status', data.get('endpoint_status')),
+        'idle_remaining_seconds': st.get('idle_remaining_seconds', data.get('idle_remaining_seconds')),
+        'message': st.get('message') or st.get('error') or data.get('message') or data.get('error') or '',
+        'base_url': data.get('base_url') or '',
+        'model': data.get('model') or '',
+    }
+
+
+def strip_markdown_excerpt(text: Any, max_len: int = 180) -> str:
+    """Convert Markdown text into a clean single-line excerpt with no raw syntax or data URIs."""
+    s = str(text or '')
+    if not s:
+        return ''
+    # Remove data:image/... URIs (including markdown image wrappers)
+    s = re.sub(r'!\[[^\]]*\]\(\s*data:[^)]*\)', ' ', s)
+    s = re.sub(r'data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+', ' ', s)
+    # Replace images and links with readable text
+    s = re.sub(r'!\[([^\]]*)\]\([^)]*\)', r'\1', s)
+    s = re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', s)
+    # Strip fenced code block markers
+    s = re.sub(r'```[\w+-]*|~~~[\w+-]*', ' ', s)
+    # Strip HTML tags
+    s = re.sub(r'<[^>]+>', ' ', s)
+    # Process line-level markdown markers (headings, blockquotes, lists, table separators)
+    cleaned_lines: list[str] = []
+    for raw_line in s.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r'^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$', line):
+            continue
+        if re.match(r'^[-*_]{3,}$', line):
+            continue
+        line = re.sub(r'^#{1,6}\s+', '', line)
+        line = re.sub(r'^>\s*', '', line)
+        line = re.sub(r'^[-*+]\s+', '', line)
+        line = re.sub(r'^\d+\.\s+', '', line)
+        line = line.replace('|', ' ')
+        cleaned_lines.append(line)
+    out = ' '.join(cleaned_lines)
+    # Strip inline markdown emphasis/code delimiters
+    out = re.sub(r'[*_`~]+', '', out)
+    out = re.sub(r'\s+', ' ', out).strip()
+    if max_len > 0 and len(out) > max_len:
+        return out[:max_len].rstrip()
+    return out
 
 
 def _find_assignment(media_assignments: list[dict[str, Any]] | None, purpose: str) -> dict[str, Any]:
@@ -215,8 +283,8 @@ def _build_services_section(
         if not isinstance(svc, dict):
             continue
         svc_id = str(svc.get('id') or '')
-        live = status_by_id.get(svc_id, {})
-        phase = normalize_service_phase(live.get('phase') or live.get('state'))
+        live_raw = status_by_id.get(svc_id, {})
+        live = _extract_service_live(live_raw)
         cards.append(
             {
                 'id': svc_id,
@@ -225,17 +293,17 @@ def _build_services_section(
                 'mcp_model': svc.get('mcp_model') or '',
                 'idle_seconds': int(svc.get('idle_seconds') or 0),
                 'auto_start': bool(svc.get('auto_start', True)),
-                'base_url': svc.get('base_url') or live.get('base_url') or '',
-                'model': svc.get('model') or live.get('model') or '',
+                'base_url': svc.get('base_url') or live['base_url'],
+                'model': svc.get('model') or live['model'],
                 'api_key_configured': bool(svc.get('api_key_configured')),
                 'provided_by': svc.get('provided_by'),
                 'resolution_error': svc.get('resolution_error'),
-                'phase': phase,
-                'raw_state': live.get('phase') or live.get('state') or 'unknown',
-                'endpoint_reachable': live.get('endpoint_reachable'),
-                'endpoint_status': live.get('endpoint_status'),
-                'idle_remaining_seconds': live.get('idle_remaining_seconds'),
-                'message': live.get('message') or live.get('error') or '',
+                'phase': live['phase'],
+                'raw_state': live['raw_state'],
+                'endpoint_reachable': live['endpoint_reachable'],
+                'endpoint_status': live['endpoint_status'],
+                'idle_remaining_seconds': live['idle_remaining_seconds'],
+                'message': live['message'],
             }
         )
 
@@ -263,20 +331,35 @@ def _build_models_section(
     for conn in providers or []:
         if not isinstance(conn, dict):
             continue
-        models = conn.get('models') or []
-        enabled = [m for m in models if isinstance(m, dict) and m.get('enabled', True)]
+        raw_models = conn.get('models') or []
+        models = [
+            {
+                'id': m.get('id') or m.get('upstream_id') or '',
+                'upstream_id': m.get('upstream_id') or m.get('id') or '',
+                'name': m.get('name') or m.get('upstream_id') or m.get('id') or '',
+                'enabled': bool(m.get('enabled', True)),
+                'uses': list(m.get('uses') or []) if isinstance(m.get('uses'), list) else [],
+                'latency_ms': m.get('latency_ms'),
+                'ttft_ms': m.get('ttft_ms'),
+            }
+            for m in raw_models
+            if isinstance(m, dict)
+        ]
+        enabled = [m for m in models if m['enabled']]
         total_model_count += len(models)
         enabled_model_count += len(enabled)
+        cfg = conn.get('config') if isinstance(conn.get('config'), dict) else {}
         connections.append(
             {
                 'id': conn.get('id'),
                 'name': conn.get('name') or conn.get('id') or '',
-                'family': conn.get('family') or conn.get('provider') or '',
-                'base_url': conn.get('base_url') or '',
-                'enabled': bool(conn.get('enabled', True)),
+                'family': conn.get('family') or conn.get('protocol') or conn.get('provider_id') or conn.get('provider') or '',
+                'base_url': conn.get('base_url') or cfg.get('base_url') or '',
+                'enabled': bool(conn.get('is_enabled', conn.get('enabled', True))),
                 'visibility': conn.get('visibility') or 'private',
                 'model_count': len(models),
                 'enabled_model_count': len(enabled),
+                'models': models,
             }
         )
     return {
@@ -345,13 +428,14 @@ def build_overview_payload(
     for svc in (services_status or {}).get('services') or []:
         if not isinstance(svc, dict):
             continue
+        live = _extract_service_live(svc)
         services_health.append(
             {
                 'id': svc.get('id'),
                 'name': svc.get('name') or svc.get('id'),
                 'kind': svc.get('kind') or svc.get('id'),
-                'phase': normalize_service_phase(svc.get('phase') or svc.get('state')),
-                'model': svc.get('model') or '',
+                'phase': live['phase'],
+                'model': live['model'],
             }
         )
 
