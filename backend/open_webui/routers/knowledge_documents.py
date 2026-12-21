@@ -9,6 +9,7 @@ from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.files import Files
+from open_webui.models.index_jobs import Item, Job
 from open_webui.models.knowledge import Knowledge, KnowledgeFile, Knowledges
 from open_webui.utils import document_library as documents
 from open_webui.utils.access_control.files import can_access_file_row
@@ -227,6 +228,9 @@ class JobProgress(BaseModel):
 class IndexStatus(BaseModel):
     file_id: str
     knowledge_id: str
+    # MCP task lifecycle. Keep this separate from the legacy business index_state.
+    status: Literal['queued', 'running', 'completed', 'failed']
+    # Legacy document-generation state retained for older clients.
     index_state: Literal['pending', 'completed', 'failed', 'unknown']
 
 
@@ -279,4 +283,23 @@ async def index_status(
     states = await documents.index_states(db, [pair])
     if pair not in states:
         raise HTTPException(404, 'File not found')
-    return {'file_id': file_id, 'knowledge_id': knowledge_id, 'index_state': states[pair]}
+    index_state = states[pair]
+    active_status = await db.scalar(
+        select(Job.status)
+        .join(Item, Item.job_id == Job.job_id)
+        .where(Job.knowledge_id == knowledge_id, Item.file_id == file_id)
+        .order_by(Job.created.desc())
+    )
+    if index_state in {'completed', 'failed'}:
+        task_status = index_state
+    elif active_status in {'queued', 'running'}:
+        task_status = active_status
+    else:
+        # pending and unknown are legacy states without an MCP task record.
+        task_status = 'queued'
+    return {
+        'file_id': file_id,
+        'knowledge_id': knowledge_id,
+        'status': task_status,
+        'index_state': index_state,
+    }

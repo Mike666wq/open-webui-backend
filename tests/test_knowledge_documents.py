@@ -35,6 +35,7 @@ from open_webui.internal.db import get_async_db  # noqa: E402
 from open_webui.main import app  # noqa: E402
 from open_webui.models.access_grants import AccessGrant  # noqa: E402
 from open_webui.models.files import File, FileForm, Files  # noqa: E402
+from open_webui.models.index_jobs import Generation, Item, Job, Lease  # noqa: E402
 from open_webui.models.knowledge import (  # noqa: E402
     Knowledge,
     KnowledgeDirectory,
@@ -54,11 +55,10 @@ from open_webui.models.users import User  # noqa: E402
 from open_webui.routers import files as files_router  # noqa: E402
 from open_webui.routers import retrieval as retrieval_router  # noqa: E402
 from open_webui.utils import document_library as documents  # noqa: E402
+from open_webui.utils import index_jobs as jobs  # noqa: E402
 from open_webui.utils import resource_service  # noqa: E402
 from open_webui.utils.auth import get_verified_user  # noqa: E402
 from open_webui.utils.resource_visibility import including_recycled, install_resource_visibility  # noqa: E402
-from open_webui.models.index_jobs import Generation, Item, Job, Lease
-from open_webui.utils import index_jobs as jobs
 from sqlalchemy import delete, select, update  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 
@@ -703,7 +703,15 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
 
         async def check(state):
             status = await self.request('GET', base + '/files/' + fid + '/index-status')
-            self.assertEqual(status, dict(file_id=fid, knowledge_id=kid, index_state=state))
+            self.assertEqual(
+                status,
+                dict(
+                    file_id=fid,
+                    knowledge_id=kid,
+                    status={'pending': 'queued', 'completed': 'completed', 'failed': 'failed'}[state],
+                    index_state=state,
+                ),
+            )
             self.assertEqual((await self.request('GET', base + '/files'))['items'][0]['index_state'], state)
             self.assertEqual((await self.request('GET', route))['index_state'], state)
             self.assertEqual((await self.request('GET', base))['files'][0]['index_state'], state)
