@@ -22,13 +22,13 @@ The POST returned HTTP 202.
 
 Jobs progress from `queued` to `running` and finish as `completed` or `failed`. The counters count successes and failures separately. Any failure makes the final status `failed`. An empty library completes immediately. A version change or access loss prevents that item from publishing. Job status describes this attempt. The file's `index_state` describes the current version in this library.
 
-`GET /api/v1/knowledge/b7f95ff8-8a99-411c-9918-024688f6e292/files/6dd79e66-f8c4-43e4-98af-7f65fe7f8b48/index-status` requires read access and returned HTTP 200. `status` is the MCP-compatible task lifecycle and uses only `queued`, `running`, `completed` or `failed`. `index_state` remains the legacy business state for the current document version and keeps its `pending`, `completed`, `failed` and `unknown` values. These fields are intentionally separate.
+`GET /api/v1/knowledge/b7f95ff8-8a99-411c-9918-024688f6e292/files/6dd79e66-f8c4-43e4-98af-7f65fe7f8b48/index-status` requires read access and returned HTTP 200. `status` is nullable. Known values are `queued`, `running`, `completed` or `failed`. `index_state` remains the legacy business state for the current document version and keeps its `pending`, `completed`, `failed` and `unknown` values. These fields are intentionally separate.
 
 ```json
 {"file_id":"6dd79e66-f8c4-43e4-98af-7f65fe7f8b48","knowledge_id":"b7f95ff8-8a99-411c-9918-024688f6e292","status":"completed","index_state":"completed"}
 ```
 
-While an item is present in an active job, `status` follows that job's `queued` or `running` state. After the item finishes, it follows the resulting `completed` or `failed` index state. Older rows and legacy files with `index_state: pending` or `unknown` have no durable MCP task record, so the endpoint reports `status: queued` while preserving the original `index_state` value. Clients that only read `index_state` remain compatible.
+The newest active item for this library, file and current version supplies `status` even when the previous `index_state` is `completed` or `failed`. Finishing an item removes its association and publishes the per-file result. Without an active item, `completed` or `failed` is the fallback. For untracked `pending` or `unknown`, `status` is JSON `null`. Only the job endpoint reports batch progress, and its `status` is always one of the four task states.
 
 ## Recovery and deployment
 

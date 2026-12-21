@@ -229,7 +229,7 @@ class IndexStatus(BaseModel):
     file_id: str
     knowledge_id: str
     # MCP task lifecycle. Keep this separate from the legacy business index_state.
-    status: Literal['queued', 'running', 'completed', 'failed']
+    status: Literal['queued', 'running', 'completed', 'failed'] | None
     # Legacy document-generation state retained for older clients.
     index_state: Literal['pending', 'completed', 'failed', 'unknown']
 
@@ -278,25 +278,27 @@ async def index_status(
     from open_webui.utils.index_jobs import targets
 
     _mark_no_store(response)
-    await targets(db, user, knowledge_id, [file_id], 'read')
+    versions = await targets(db, user, knowledge_id, [file_id], 'read')
+    task_status = await db.scalar(
+        select(Job.status)
+        .join(Item, Item.job_id == Job.job_id)
+        .where(
+            Job.knowledge_id == knowledge_id,
+            Item.file_id == file_id,
+            Item.version == versions[file_id],
+            Job.status.in_(('queued', 'running')),
+        )
+        .order_by(Job.created.desc(), Job.job_id.desc())
+        .limit(1)
+    )
     pair = (knowledge_id, file_id)
     states = await documents.index_states(db, [pair])
     if pair not in states:
         raise HTTPException(404, 'File not found')
     index_state = states[pair]
-    active_status = await db.scalar(
-        select(Job.status)
-        .join(Item, Item.job_id == Job.job_id)
-        .where(Job.knowledge_id == knowledge_id, Item.file_id == file_id)
-        .order_by(Job.created.desc())
-    )
-    if index_state in {'completed', 'failed'}:
+    # finish() removes the item when publishing the per-file result.
+    if task_status is None and index_state in {'completed', 'failed'}:
         task_status = index_state
-    elif active_status in {'queued', 'running'}:
-        task_status = active_status
-    else:
-        # pending and unknown are legacy states without an MCP task record.
-        task_status = 'queued'
     return {
         'file_id': file_id,
         'knowledge_id': knowledge_id,

@@ -685,6 +685,30 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await db.get(Generation, (kid, fid)))
             self.assertEqual((await db.get(Job, job.job_id)).failed, 1)
 
+    async def test_active_job_precedes_previous_file_result(self):
+        kid, fid, base = await self.job_fixture()
+        route = base + f'/files/{fid}/index-status'
+        for previous, error, result in [('completed', ValueError('invalid'), 'failed'), ('failed', None, 'completed')]:
+            await self.request('POST', base + '/reindex-jobs', {'file_ids': [fid]}, expected=202)
+            expected = dict(knowledge_id=kid, file_id=fid, status='queued', index_state=previous)
+            self.assertEqual(await self.request('GET', route), expected)
+            work = await jobs.claim()
+            self.assertEqual(await self.request('GET', route), {**expected, 'status': 'running'})
+            await jobs.finish(*work, {}, error)
+            self.assertEqual(await self.request('GET', route), {**expected, 'status': result, 'index_state': result})
+
+    async def test_untracked_file_has_no_task_status(self):
+        kid, fid, base = await self.job_fixture()
+        for state in ('unknown', 'pending'):
+            async with get_async_db() as db:
+                file = await db.get(File, fid)
+                file.data = {'status': state}
+                await db.commit()
+            self.assertEqual(
+                await self.request('GET', base + f'/files/{fid}/index-status'),
+                dict(knowledge_id=kid, file_id=fid, status=None, index_state=state),
+            )
+
     async def test_job_state_projection_and_stale_save(self):
         kid, fid, base = await self.job_fixture()
         route = base + '/documents/' + fid
@@ -708,7 +732,7 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
                 dict(
                     file_id=fid,
                     knowledge_id=kid,
-                    status={'pending': 'queued', 'completed': 'completed', 'failed': 'failed'}[state],
+                    status='queued',  # The third version still has an outstanding item.
                     index_state=state,
                 ),
             )
