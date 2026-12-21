@@ -98,6 +98,9 @@ class AsyncVectorDBClient:
     async def upsert(self, collection_name: str, items: List[VectorItem]) -> None:
         return await asyncio.to_thread(lambda: self.sync.upsert(collection_name, items))
 
+    async def verify_staged(self, collection: str, fid: str, token: str, expected: set[str]) -> bool:
+        return await asyncio.to_thread(lambda: self.sync.verify_staged(collection, fid, token, expected))
+
     async def search(
         self,
         collection_name: str,

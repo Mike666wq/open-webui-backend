@@ -33,7 +33,7 @@ from open_webui.retrieval.utils import get_embedding_function
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.knowledge import is_external_knowledge
 from open_webui.routers.notes import check_notes_access
-from open_webui.routers.retrieval import ProcessFileForm, process_file
+from open_webui.routers.retrieval import ReplaceLinkedFileForm, process_file
 from open_webui.storage.provider import Storage
 from open_webui.utils.access_control import (
     has_permission,
@@ -1082,14 +1082,9 @@ async def _sync_note_to_knowledge(  # noqa: C901
         file_path=file_path,
     )
     try:
-        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge_id, filter={'file_id': file_id})
-    except Exception as exc:
-        log.debug('Old snapshot vectors were not deleted for %s: %s', file_id, exc)
-
-    try:
         await process_file(
             request,
-            ProcessFileForm(file_id=file_id, content=content, collection_name=knowledge_id),
+            ReplaceLinkedFileForm(file_id=file_id, collection_name=knowledge_id),
             user=user,
             db=db,
         )

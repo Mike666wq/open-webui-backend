@@ -178,6 +178,7 @@ class KnowledgeForm(BaseModel):
 
 
 class FileUserResponse(FileModelResponse):
+    index_state: str = 'unknown'
     directory_id: str | None = None
     directory_path: str = ''
     has_original: bool = True
@@ -460,6 +461,8 @@ class KnowledgeTable:
                 total = len(rows)
                 rows = rows[skip : skip + limit] if limit else rows[skip:]
 
+                from open_webui.utils.document_library import index_states
+                states = await index_states(db, [(kb.id, f.id) for f, _, kb in rows])
                 items = []
                 for file, user, knowledge in rows:
                     items.append(
@@ -472,6 +475,7 @@ class KnowledgeTable:
                             created_at=file.created_at,
                             updated_at=file.updated_at,
                             user=(UserResponse(**UserModel.model_validate(user).model_dump()) if user else None),
+                            index_state=states.get((knowledge.id, file.id), 'unknown'),
                             collection=(await self._to_knowledge_model(knowledge, db=db)).model_dump(),
                         )
                     )
@@ -636,9 +640,12 @@ class KnowledgeTable:
                         paths[directory_id] = '/'.join(reversed(names))
                     return paths[directory_id]
 
+                from open_webui.utils.document_library import index_states
+                states = await index_states(db, [(knowledge_id, f.id) for f, _, _ in items])
                 files = [
                     FileUserResponse(
                         id=file.id,
+                        index_state=states.get((knowledge_id, file.id), 'unknown'),
                         directory_id=directory_id,
                         directory_path=directory_path(directory_id),
                         has_original=bool(file.path),
@@ -736,16 +743,20 @@ class KnowledgeTable:
                     .filter(KnowledgeFile.knowledge_id == knowledge_id)
                     .filter(_visible_knowledge_file_link())
                 )
+                from open_webui.utils.document_library import index_states
+
+                rows = [row for row in result.all() if managed_file_visible_in_knowledge(row, knowledge_id)]
+                states = await index_states(db, [(knowledge_id, row.id) for row in rows])
                 return [
                     FileMetadataResponse(
                         id=row.id,
+                        index_state=states.get((knowledge_id, row.id), 'unknown'),
                         hash=row[3],
                         meta=row[4],
                         created_at=row[5],
                         updated_at=row[6],
                     )
-                    for row in result.all()
-                    if managed_file_visible_in_knowledge(row, knowledge_id)
+                    for row in rows
                 ]
         except Exception:
             return []

@@ -1564,6 +1564,7 @@ async def save_docs_to_vector_db(
     split: bool = True,
     add: bool = False,
     user: UserModel | None = None,
+    stage_batch=None,
 ) -> bool:
     texts, metadatas = await run_in_threadpool(
         _chunk_docs, request, docs, collection_name, config, metadata=metadata, split=split
@@ -1655,6 +1656,9 @@ async def save_docs_to_vector_db(
                     for idx, text in enumerate(buffer_texts)
                 ]
 
+                if stage_batch is not None:
+                    await stage_batch(items)
+                    continue
                 inserted_ids.extend(item['id'] for item in items)
                 await ASYNC_VECTOR_DB_CLIENT.insert(
                     collection_name=collection_name,
@@ -1678,14 +1682,21 @@ async def save_docs_to_vector_db(
         log.info('added %s items to collection %s', len(texts), collection_name)
         return True
     except Exception as e:
-        log.exception(e)
-        raise e
+        if stage_batch is None:
+            log.exception(e)
+        raise
 
 
 class ProcessFileForm(BaseModel):
     file_id: str
     content: str | None = None
     collection_name: str | None = None
+
+
+class ReplaceLinkedFileForm(ProcessFileForm):
+    """Internal request for a linked file whose new content is already committed."""
+
+    collection_name: str
 
 
 _TRUSTED_KNOWLEDGE_IMPORT: ContextVar[dict | None] = ContextVar(
@@ -1754,9 +1765,37 @@ async def process_file(
     Uploads call index_file directly so they can finish knowledge linking before
     reporting completion.
     """
-    result = await index_file(request, form_data, user, db)
     from open_webui.utils.document_library import is_document_managed
 
+    # Explicit reprocessing must not append unversioned vectors to a published generation.
+    if not _TRUSTED_KNOWLEDGE_IMPORT.get() and form_data.content is None:
+        from open_webui.models.index_jobs import Generation
+        from open_webui.models.knowledge import Knowledges
+        from open_webui.utils.index_jobs import submit, wait_for_job
+
+        fid = form_data.file_id
+        collection = form_data.collection_name or f'file-{fid}'
+        managed = await is_document_managed(fid, db=db)
+        if managed or isinstance(form_data, ReplaceLinkedFileForm) or await db.get(Generation, (collection, fid)):
+            kid = collection
+            if collection == f'file-{fid}':
+                links = await Knowledges.get_knowledges_by_file_id(fid, db=db)
+                if not links:
+                    raise HTTPException(404, 'File not found')
+                kid = links[0].id
+            job = await submit(db, user, kid, [fid])
+            await wait_for_job(job['job_id'])
+            file = await Files.get_file_by_id(fid, db=db)
+            if not file or not await can_access_file_row(file, user, 'write', db=db):
+                raise HTTPException(404, 'File not found')
+            return {
+                'status': True,
+                'collection_name': collection,
+                'filename': file.filename,
+                'content': (file.data or {}).get('content', ''),
+            }
+
+    result = await index_file(request, form_data, user, db)
     if not await is_document_managed(form_data.file_id):
         async with get_async_db() as session:
             await Files.update_file_data_by_id(
@@ -1841,11 +1880,6 @@ async def index_file(
                     text_content = form_data.content
                 else:
                     text_content = doc_content
-                if collection_name == file_collection_name:
-                    try:
-                        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection_name)
-                    except Exception:
-                        pass
                 docs = [
                     Document(
                         page_content=text_content.replace('<br/>', '\n'),
