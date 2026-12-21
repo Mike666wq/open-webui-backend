@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.files import Files
+from open_webui.models.index_jobs import Item, Job
 from open_webui.models.knowledge import Knowledge, KnowledgeFile, Knowledges
 from open_webui.utils import document_library as documents
 from open_webui.utils.access_control.files import can_access_file_row
@@ -191,3 +194,114 @@ async def put_document(
         request=request,
         background_tasks=background_tasks,
     )
+
+
+class ReindexFiles(BaseModel):
+    model_config = {'extra': 'forbid', 'strict': True}
+    file_ids: list[str] = Field(min_length=1)
+
+    def selection(self):
+        if not all(i.strip() for i in self.file_ids):
+            raise HTTPException(422, 'Empty file identifier')
+        return sorted(set(self.file_ids))
+
+
+class ReindexAll(BaseModel):
+    model_config = {'extra': 'forbid', 'strict': True}
+    all_files: bool
+
+    def selection(self):
+        if not self.all_files:
+            raise HTTPException(422, 'Explicit all_files=true required')
+        return None
+
+
+class JobProgress(BaseModel):
+    job_id: str
+    knowledge_id: str
+    status: Literal['queued', 'running', 'completed', 'failed']
+    total: int
+    completed: int
+    failed: int
+
+
+class IndexStatus(BaseModel):
+    file_id: str
+    knowledge_id: str
+    # MCP task lifecycle. Keep this separate from the legacy business index_state.
+    status: Literal['queued', 'running', 'completed', 'failed'] | None
+    # Legacy document-generation state retained for older clients.
+    index_state: Literal['pending', 'completed', 'failed', 'unknown']
+
+
+@router.post('/{knowledge_id}/reindex-jobs', status_code=202, response_model=JobProgress)
+async def start_reindex(
+    knowledge_id: str,
+    body: ReindexFiles | ReindexAll,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.utils.index_jobs import submit
+
+    return await submit(db, user, knowledge_id, body.selection())
+
+
+@router.get('/{knowledge_id}/reindex-jobs/{job_id}', response_model=JobProgress)
+async def reindex_progress(
+    knowledge_id: str,
+    job_id: str,
+    response: Response,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.models.index_jobs import Job
+    from open_webui.utils.index_jobs import authorize
+
+    _mark_no_store(response)
+    await authorize(db, user, knowledge_id)
+    job = await db.scalar(
+        select(Job).where(Job.job_id == job_id, Job.user_id == user.id, Job.knowledge_id == knowledge_id)
+    )
+    if not job:
+        raise HTTPException(404, 'Job not found')
+    return job.public()
+
+
+@router.get('/{knowledge_id}/files/{file_id}/index-status', response_model=IndexStatus)
+async def index_status(
+    knowledge_id: str,
+    file_id: str,
+    response: Response,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.utils.index_jobs import targets
+
+    _mark_no_store(response)
+    versions = await targets(db, user, knowledge_id, [file_id], 'read')
+    task_status = await db.scalar(
+        select(Job.status)
+        .join(Item, Item.job_id == Job.job_id)
+        .where(
+            Job.knowledge_id == knowledge_id,
+            Item.file_id == file_id,
+            Item.version == versions[file_id],
+            Job.status.in_(('queued', 'running')),
+        )
+        .order_by(Job.created.desc(), Job.job_id.desc())
+        .limit(1)
+    )
+    pair = (knowledge_id, file_id)
+    states = await documents.index_states(db, [pair])
+    if pair not in states:
+        raise HTTPException(404, 'File not found')
+    index_state = states[pair]
+    # finish() removes the item when publishing the per-file result.
+    if task_status is None and index_state in {'completed', 'failed'}:
+        task_status = index_state
+    return {
+        'file_id': file_id,
+        'knowledge_id': knowledge_id,
+        'status': task_status,
+        'index_state': index_state,
+    }

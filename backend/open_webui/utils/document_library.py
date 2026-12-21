@@ -839,26 +839,53 @@ async def get_index_state(
     knowledge_id: str,
     current_version: str,
 ) -> str:
-    doc = await db.get(KnowledgeDocument, file.id)
-    if doc is not None:
-        row = await db.scalar(
-            select(KnowledgeDocumentIndex).where(
-                KnowledgeDocumentIndex.file_id == file.id,
-                KnowledgeDocumentIndex.knowledge_id == knowledge_id,
-            )
-        )
-        if row is None:
-            return 'pending'
-        if row.version and row.version != current_version:
-            return 'pending'
-        normalized = _normalize_index_state(row.state)
-        return normalized if normalized in VALID_INDEX_STATES else 'pending'
+    states = await index_states(db, [(knowledge_id, file.id)], current_version)
+    return states.get((knowledge_id, file.id), 'unknown')
 
-    data = dict(getattr(file, 'data', None) or {})
-    meta = dict(getattr(file, 'meta', None) or {})
+
+async def index_states(db, pairs, current_version=None):
+    """One scoped join for a page. Never materialize the content JSON or version text."""
+    from sqlalchemy import and_, tuple_
+
+    result = {}
+    for start in range(0, len(pairs), 400):
+        rows = await db.execute(
+            select(
+                KnowledgeFile.knowledge_id,
+                File.id,
+                File.meta,
+                File.data['status'].as_string(),
+                KnowledgeDocument.file_id,
+                KnowledgeDocument.current_version,
+                KnowledgeDocumentIndex.state,
+            )
+            .select_from(KnowledgeFile)
+            .join(File, File.id == KnowledgeFile.file_id)
+            .outerjoin(KnowledgeDocument, KnowledgeDocument.file_id == File.id)
+            .outerjoin(
+                KnowledgeDocumentIndex,
+                and_(
+                    KnowledgeDocumentIndex.file_id == File.id,
+                    KnowledgeDocumentIndex.knowledge_id == KnowledgeFile.knowledge_id,
+                    KnowledgeDocumentIndex.version == KnowledgeDocument.current_version,
+                ),
+            )
+            .where(tuple_(KnowledgeFile.knowledge_id, KnowledgeFile.file_id).in_(pairs[start : start + 400]))
+        )
+        for kid, fid, meta, status_value, managed, version, state in rows:
+            if managed:
+                value = _normalize_index_state(state) if state and current_version in (None, version) else 'pending'
+                result[kid, fid] = value if value in VALID_INDEX_STATES else 'pending'
+            else:
+                result[kid, fid] = legacy_state(meta, status_value, kid)
+    return result
+
+
+def legacy_state(meta, data_status, knowledge_id):
+    meta = meta if isinstance(meta, dict) else {}
     index_state = dict(meta.get('index_state') or {}) if isinstance(meta.get('index_state'), dict) else {}
     per_kb = index_state.get(knowledge_id) if isinstance(index_state.get(knowledge_id), dict) else {}
-    raw = str(per_kb.get('state') or data.get('status') or meta.get('status') or 'unknown').lower()
+    raw = str(per_kb.get('state') or data_status or meta.get('status') or 'unknown').lower()
     normalized = _normalize_index_state(raw)
     return normalized if normalized in VALID_INDEX_STATES else 'unknown'
 
@@ -1329,6 +1356,11 @@ async def update_document(  # noqa: C901
                     updated_at=timestamp,
                 )
 
+        if current_version != new_version:
+            from open_webui.utils.index_jobs import enqueue
+            for kb_id in linked_kbs:
+                await enqueue(db, user.id, kb_id, {file.id: new_version})
+
         db.add(
             KnowledgeDocumentUpdate(
                 id=str(uuid.uuid4()),
@@ -1388,19 +1420,6 @@ async def update_document(  # noqa: C901
             'index_state': index_state,
         }
 
-        if background_tasks is not None and current_version != new_version:
-            # Indexing is derived from the version; failures are recorded in
-            # knowledge_document_index and never roll back the edit.
-            for kb_id in linked_kbs:
-                background_tasks.add_task(
-                    index_document_in_background,
-                    request,
-                    user,
-                    file.id,
-                    kb_id,
-                    new_version,
-                    content,
-                )
         return response
 
 
@@ -1467,122 +1486,3 @@ async def health_report(  # noqa: C901
             )
     total = len(items)
     return {'items': items[offset : offset + limit], 'total': total}
-
-
-# ---------------------------------------------------------------------------
-# Background indexing (derived, fenced by version; never writes content back)
-
-
-async def _embedding_readiness(request) -> dict[str, Any]:
-    bypass = bool(await Config.get('rag.bypass_embedding_and_retrieval'))
-    if bypass:
-        return {'ready': True, 'bypass': True}
-    engine = (await Config.get('rag.embedding_engine')) or ''
-    ready = False
-    if engine == 'openai':
-        ready = bool(
-            (await Config.get('rag.embedding_model'))
-            and (await Config.get('rag.openai.api_key'))
-            and (await Config.get('rag.openai.api_base_url'))
-        )
-    elif engine == 'ollama':
-        ready = bool((await Config.get('rag.embedding_model')) and (await Config.get('rag.ollama.url')))
-    elif engine == 'azure_openai':
-        ready = bool(
-            (await Config.get('rag.embedding_model'))
-            and (await Config.get('rag.azure_openai.api_key'))
-            and (await Config.get('rag.azure_openai.api_base_url'))
-        )
-    elif engine == 'provider':
-        try:
-            from open_webui.utils.media_assignment import EMBEDDING, assignment_state
-
-            state = await assignment_state(EMBEDDING)
-            ready = bool(state.get('ready'))
-        except Exception:
-            ready = False
-    elif engine == '':
-        try:
-            from open_webui.env import USE_SLIM
-
-            app = getattr(request, 'app', None)
-            ready = (not USE_SLIM) and callable(getattr(app.state, 'EMBEDDING_FUNCTION', None))
-        except Exception:
-            ready = False
-    return {'ready': ready, 'bypass': False}
-
-
-async def index_document_in_background(
-    request,
-    user,
-    file_id: str,
-    knowledge_id: str,
-    version: str,
-    content: str,
-) -> None:
-    try:
-        readiness = await _embedding_readiness(request)
-    except Exception:
-        readiness = {'ready': False, 'bypass': False}
-    if not readiness.get('ready'):
-        # Keep pending; a later configured reindex can recover from the stored version.
-        return
-    try:
-        async with get_async_db_context() as db:
-            doc = await db.get(KnowledgeDocument, file_id)
-            if doc is None or doc.current_version != version:
-                return
-        if readiness.get('bypass'):
-            await record_document_index_state(file_id, knowledge_id, version, 'completed')
-            return
-
-        from open_webui.routers import retrieval
-        from open_webui.routers.retrieval import ProcessFileForm
-
-        # Refresh the per-file collection first, then the knowledge collection.
-        try:
-            async with get_async_db_context() as db:
-                with trusted_document_index(
-                    file_id=file_id,
-                    version=version,
-                    knowledge_id=None,
-                    content=content,
-                    collection_name=f'file-{file_id}',
-                ):
-                    await retrieval.process_file(
-                        request,
-                        ProcessFileForm(file_id=file_id, content=content),
-                        user=user,
-                        db=db,
-                    )
-        except Exception as exc:
-            log.warning('Could not refresh file collection for document %s: %s', file_id, exc)
-
-        async with get_async_db_context() as db:
-            from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
-
-            try:
-                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=knowledge_id):
-                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge_id, filter={'file_id': file_id})
-            except Exception as exc:
-                log.debug('Could not clear old knowledge vectors for %s: %s', file_id, exc)
-            with trusted_document_index(
-                file_id=file_id,
-                version=version,
-                knowledge_id=knowledge_id,
-                content=content,
-                collection_name=knowledge_id,
-            ):
-                await retrieval.process_file(
-                    request,
-                    ProcessFileForm(file_id=file_id, content=content, collection_name=knowledge_id),
-                    user=user,
-                    db=db,
-                )
-        await record_document_index_state(file_id, knowledge_id, version, 'completed')
-    except Exception as exc:
-        log.warning('Document indexing failed for %s/%s: %s', file_id, knowledge_id, exc)
-        try:
-            await record_document_index_state(file_id, knowledge_id, version, 'failed', str(exc))
-        except Exception:
-            log.exception('Could not record document index failure for %s', file_id)

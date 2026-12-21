@@ -7,6 +7,7 @@ idempotent updates, history/restore and the guards that stop the legacy
 update/index chains from overwriting versioned documents.
 """
 
+import asyncio
 import base64
 import os
 import sys
@@ -34,6 +35,7 @@ from open_webui.internal.db import get_async_db  # noqa: E402
 from open_webui.main import app  # noqa: E402
 from open_webui.models.access_grants import AccessGrant  # noqa: E402
 from open_webui.models.files import File, FileForm, Files  # noqa: E402
+from open_webui.models.index_jobs import Generation, Item, Job, Lease  # noqa: E402
 from open_webui.models.knowledge import (  # noqa: E402
     Knowledge,
     KnowledgeDirectory,
@@ -53,10 +55,11 @@ from open_webui.models.users import User  # noqa: E402
 from open_webui.routers import files as files_router  # noqa: E402
 from open_webui.routers import retrieval as retrieval_router  # noqa: E402
 from open_webui.utils import document_library as documents  # noqa: E402
+from open_webui.utils import index_jobs as jobs  # noqa: E402
 from open_webui.utils import resource_service  # noqa: E402
 from open_webui.utils.auth import get_verified_user  # noqa: E402
 from open_webui.utils.resource_visibility import including_recycled, install_resource_visibility  # noqa: E402
-from sqlalchemy import delete, select  # noqa: E402
+from sqlalchemy import delete, select, update  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 
 PNG_BYTES = base64.b64decode(
@@ -114,6 +117,9 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
         all_ids = self.knowledge_ids + self.file_ids
         with including_recycled():
             async with get_async_db() as db:
+                await db.execute(delete(Item).where(Item.file_id.in_(self.file_ids)))
+                await db.execute(delete(Job).where(Job.user_id.in_(self.user_ids)))
+                await db.execute(delete(Generation).where(Generation.file_id.in_(self.file_ids)))
                 for cls in (
                     KnowledgeDocumentUpdate,
                     KnowledgeDocumentIndex,
@@ -621,6 +627,319 @@ class KnowledgeDocumentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(index_row)
             self.assertEqual((index_row.version, index_row.state), (v3, 'completed'))
         self.assertEqual((await self.request('GET', route))['content'], '# Indexed v3\n')
+
+    async def job_fixture(self):
+        kb = await self.create_kb()
+        fid = await self.add_file(name='job.md', raw=b'first', kb_id=kb.id)
+        return kb.id, fid, f'/api/v1/knowledge/{kb.id}'
+
+    async def test_job_selection_and_account_scope(self):
+        kid, fid, base = await self.job_fixture()
+        path = base + '/reindex-jobs'
+        for body in (
+            {},
+            {'file_ids': []},
+            {'file_ids': [' ']},
+            {'all_files': False},
+            {'all_files': 1},
+            {'file_ids': [fid], 'all_files': True},
+            {'file_ids': [fid], 'all_files': False},
+            {'all_files': True, 'x': 1},
+        ):
+            await self.request('POST', path, body, expected=422)
+        other = await self.create_kb()
+        foreign = await self.add_file(name='other.md', raw=b'other', kb_id=other.id)
+        await self.request('POST', path, {'file_ids': [fid, foreign]}, expected=404)
+        await self.request('GET', base + f'/files/{foreign}/index-status', expected=404)
+        await self.grant(kid, self.reader.id)
+        await self.request('POST', path, {'all_files': True}, user=self.reader, expected=403)
+        a, b = await asyncio.gather(
+            self.request('POST', path, {'file_ids': [fid, fid]}, expected=202),
+            self.request('POST', path, {'all_files': True}, expected=202),
+        )
+        self.assertEqual(a, b)
+        self.assertEqual(a, dict(job_id=a['job_id'], knowledge_id=kid, status='queued', total=1, completed=0, failed=0))
+        await self.grant(kid, self.writer.id, 'write')
+        await self.request('GET', path + '/' + a['job_id'], user=self.writer, expected=404)
+        await self.request('GET', f'/api/v1/knowledge/{other.id}/reindex-jobs/{a["job_id"]}', expected=404)
+
+    async def test_job_recovery_and_revoke(self):
+        kid, fid, base = await self.job_fixture()
+        grant = await self.grant(kid, self.writer.id, 'write')
+        path = base + '/reindex-jobs'
+        response = await self.request('POST', path, {'file_ids': [fid]}, user=self.writer, expected=202)
+        job, item, token = await jobs.claim()
+        self.assertIsNone(await jobs.claim())
+        async with get_async_db() as db:
+            await db.execute(update(Lease).values(until=0))
+            await db.commit()
+        resumed = await jobs.claim()
+        self.assertEqual(resumed[1].attempts, 2)
+        self.assertFalse(await jobs.finish(job, item, token, {}))
+        async with get_async_db() as db:
+            await db.execute(delete(AccessGrant).where(AccessGrant.id == grant))
+            await db.commit()
+        self.assertFalse(await jobs.finish(*resumed, {kid: ['old']}))
+        await self.request('GET', path + '/' + response['job_id'], user=self.writer, expected=403)
+        async with get_async_db() as db:
+            self.assertIsNone(await db.get(Generation, (kid, fid)))
+            self.assertEqual((await db.get(Job, job.job_id)).failed, 1)
+
+    async def test_active_job_precedes_previous_file_result(self):
+        kid, fid, base = await self.job_fixture()
+        route = base + f'/files/{fid}/index-status'
+        for previous, error, result in [('completed', ValueError('invalid'), 'failed'), ('failed', None, 'completed')]:
+            await self.request('POST', base + '/reindex-jobs', {'file_ids': [fid]}, expected=202)
+            expected = dict(knowledge_id=kid, file_id=fid, status='queued', index_state=previous)
+            self.assertEqual(await self.request('GET', route), expected)
+            work = await jobs.claim()
+            self.assertEqual(await self.request('GET', route), {**expected, 'status': 'running'})
+            await jobs.finish(*work, {}, error)
+            self.assertEqual(await self.request('GET', route), {**expected, 'status': result, 'index_state': result})
+
+    async def test_untracked_file_has_no_task_status(self):
+        kid, fid, base = await self.job_fixture()
+        for state in ('unknown', 'pending'):
+            async with get_async_db() as db:
+                file = await db.get(File, fid)
+                file.data = {'status': state}
+                await db.commit()
+            self.assertEqual(
+                await self.request('GET', base + f'/files/{fid}/index-status'),
+                dict(knowledge_id=kid, file_id=fid, status=None, index_state=state),
+            )
+
+    async def test_job_state_projection_and_stale_save(self):
+        kid, fid, base = await self.job_fixture()
+        route = base + '/documents/' + fid
+
+        async def edit(text):
+            detail = await self.request('GET', route)
+            return await self.request(
+                'PUT', route, dict(content=text, expected_version=detail['version'], request_id=str(uuid.uuid4()))
+            )
+
+        saved = await edit('second')
+        claimed = await jobs.claim()
+        self.assertEqual(claimed[1].version, saved['version'])
+        saved = await edit('third')
+        self.assertFalse(await jobs.finish(*claimed, {kid: ['old']}))
+
+        async def check(state):
+            status = await self.request('GET', base + '/files/' + fid + '/index-status')
+            self.assertEqual(
+                status,
+                dict(
+                    file_id=fid,
+                    knowledge_id=kid,
+                    status='queued',  # The third version still has an outstanding item.
+                    index_state=state,
+                ),
+            )
+            self.assertEqual((await self.request('GET', base + '/files'))['items'][0]['index_state'], state)
+            self.assertEqual((await self.request('GET', route))['index_state'], state)
+            self.assertEqual((await self.request('GET', base))['files'][0]['index_state'], state)
+
+        await check('pending')
+        for state, legacy in [('completed', 'failed'), ('failed', 'completed')]:
+            async with get_async_db() as db:
+                f = await db.get(File, fid)
+                f.meta = {**f.meta, 'index_state': {kid: {'state': legacy}}}
+                await db.commit()
+            await documents.record_document_index_state(fid, kid, saved['version'], state)
+            await check(state)
+        async with get_async_db() as db:
+            await db.execute(delete(KnowledgeDocumentIndex).where(KnowledgeDocumentIndex.file_id == fid))
+            await db.commit()
+        await check('pending')
+
+    async def test_job_partial_resume_and_light_status(self):
+        from open_webui.internal.db import async_engine
+        from sqlalchemy import event
+
+        kid, fid, base = await self.job_fixture()
+        await self.add_file(name='other.md', raw=b'other', kb_id=kid)
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement.lower())
+
+        event.listen(async_engine.sync_engine, 'before_cursor_execute', capture)
+        try:
+            await self.grant(kid, self.reader.id)
+            result = await self.request('GET', base + '/files/' + fid + '/index-status', user=self.reader)
+            self.assertEqual(result['index_state'], 'completed')
+            self.assertFalse(
+                any(
+                    'knowledge_document_version' in sql or ' file.data,' in sql or ' file.data as ' in sql
+                    for sql in statements
+                )
+            )
+            self.assertTrue(any('json_extract' in sql for sql in statements))
+        finally:
+            event.remove(async_engine.sync_engine, 'before_cursor_execute', capture)
+        path = base + '/reindex-jobs'
+        response = await self.request('POST', path, {'all_files': True}, expected=202)
+        first = await jobs.claim()
+        await jobs.finish(*first, {})
+        second = await jobs.claim()
+        self.assertNotEqual(first[1].file_id, second[1].file_id)
+        async with get_async_db() as db:
+            await db.execute(update(Lease).values(until=0))
+            await db.commit()
+        resumed = await jobs.claim()
+        self.assertEqual(resumed[1].file_id, second[1].file_id)
+        await jobs.finish(*resumed, {})
+        result = await self.request('GET', path + '/' + response['job_id'])
+        self.assertEqual(result, {**response, 'completed': 2, 'status': 'completed'})
+
+    async def test_job_legacy_update_waits_for_worker(self):
+        kid, fid, base = await self.job_fixture()
+        with (
+            patch.object(jobs, 'stage', new=AsyncMock()),
+            patch('open_webui.routers.knowledge.publish_event', new=AsyncMock()),
+        ):
+            worker = asyncio.create_task(jobs.worker(app))
+            try:
+                result = await asyncio.wait_for(self.request('POST', base + '/file/update', {'file_id': fid}), 5)
+                self.assertEqual(result['files'][0]['id'], fid)
+                self.assertEqual(jobs.stage.await_count, 1)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_job_retry_budget(self):
+        kid, fid, base = await self.job_fixture()
+        job = await self.request('POST', base + '/reindex-jobs', {'all_files': True}, expected=202)
+        for attempt in range(1, 4):
+            work = await jobs.claim()
+            self.assertEqual(work[1].attempts, attempt)
+            await jobs.finish(*work, {}, TimeoutError())
+            self.assertIsNone(await jobs.claim())
+            async with get_async_db() as db:
+                await db.execute(update(Item).values(available=0))
+                await db.commit()
+        result = await self.request('GET', base + '/reindex-jobs/' + job['job_id'])
+        self.assertEqual(result, {**job, 'status': 'failed', 'failed': 1})
+
+    async def test_job_cold_start_concurrent_reads_and_failure(self):
+        from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT as vectors
+        from open_webui.retrieval.vector.main import GetResult
+        from open_webui.retrieval.vector.resource_guard import visible_page
+        from open_webui.utils import service_dispatch
+        from open_webui.retrieval import utils as rag
+
+        kid, fid, base = await self.job_fixture()
+        rows = [dict(id='old', metadata={'file_id': fid}, text='old')]
+
+        def fetch(n):
+            selected = rows[:n]
+            return GetResult(
+                ids=[[r['id'] for r in selected]],
+                documents=[[r['text'] for r in selected]],
+                metadatas=[[r['metadata'] for r in selected]],
+            )
+
+        def read():
+            return visible_page(fetch, kid, set(), 1).documents[0]
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def insert(collection, items):
+            self.assertEqual(collection, kid)
+            rows[:0] = items
+            entered.set()
+            await release.wait()
+            if fail:
+                raise ValueError('private backend error')
+
+        config = await retrieval_router.Config.get_many(*retrieval_router.RETRIEVAL_CONFIG_KEYS.values())
+        config.update(
+            {
+                'rag.embedding_engine': 'openai',
+                'rag.embedding_model': 'fake',
+                'rag.openai.api_base_url': 'http://fixture.invalid',
+                'rag.bypass_embedding_and_retrieval': False,
+                'rag.openai.api_key': '',
+            }
+        )
+        with (
+            patch.object(app.state, 'ef', None, create=True),
+            patch.object(retrieval_router.Config, 'get_many', return_value=config),
+            patch.object(vectors, 'has_collection', return_value=True),
+            patch.object(vectors, 'query', return_value=fetch(1)),
+            patch.object(vectors, 'verify_staged', return_value=True),
+            patch.object(vectors, 'insert', side_effect=insert),
+            patch.object(vectors, 'delete') as remove,
+            patch.object(service_dispatch, 'ensure_ready') as ready,
+            patch.object(rag, 'agenerate_openai_batch_embeddings', return_value=[[1.0]]),
+        ):
+            for fail in (True, False):
+                entered.clear()
+                release.clear()
+                job = await self.request('POST', base + '/reindex-jobs', {'file_ids': [fid]}, expected=202)
+                task = asyncio.create_task(jobs.run_one(app))
+                try:
+                    await asyncio.wait_for(entered.wait(), 4)
+                    self.assertEqual(read(), ['old'])
+                    self.assertIsNone(await jobs.claim())
+                    result = await self.request('GET', base + '/reindex-jobs/' + job['job_id'])
+                    self.assertEqual(result['status'], 'running')
+                finally:
+                    release.set()
+                    await task
+                result = await self.request('GET', base + '/reindex-jobs/' + job['job_id'])
+                self.assertEqual(result['status'], 'failed' if fail else 'completed')
+                self.assertEqual(read(), ['old' if fail else 'first'])
+                self.assertEqual(remove.await_args.kwargs.get('ids'), None if fail else ['old'])
+            self.assertEqual(ready.await_count, 2)
+            self.assertEqual(visible_page(fetch, 'foreign', set(), 1).documents, [['old']])
+
+    async def test_job_local_chroma_managed_and_shared(self):
+        from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT as vectors
+        from open_webui.retrieval.vector.dbs import chroma
+        from open_webui.retrieval import utils as rag
+        from open_webui.utils import service_dispatch
+
+        kid, fid, base = await self.job_fixture()
+        other = await self.create_kb()
+        await Knowledges.add_file_to_knowledge_by_id(other.id, fid, self.owner.id)
+        route = base + '/documents/' + fid
+        version = (await self.request('GET', route))['version']
+        await self.request('PUT', route, dict(content='replacement', expected_version=version, request_id='change'))
+        config = await retrieval_router.Config.get_many(*retrieval_router.RETRIEVAL_CONFIG_KEYS.values())
+        config.update(
+            {
+                'rag.embedding_engine': 'openai',
+                'rag.embedding_model': 'fake',
+                'rag.openai.api_base_url': 'http://fixture.invalid',
+                'rag.bypass_embedding_and_retrieval': False,
+                'rag.openai.api_key': '',
+            }
+        )
+        with (
+            patch.object(chroma, 'CHROMA_DATA_PATH', str(Path(_RUNTIME_DIR) / 'chroma-fixture')),
+            patch.object(chroma, 'CHROMA_HTTP_HOST', ''),
+            patch.object(chroma, 'USE_SLIM', False),
+            patch.object(vectors, '_sync', chroma.ChromaClient()),
+            patch.object(app.state, 'ef', None, create=True),
+            patch.object(retrieval_router.Config, 'get_many', return_value=config),
+            patch.object(service_dispatch, 'ensure_ready'),
+            patch.object(rag, 'agenerate_openai_batch_embeddings', return_value=[[1.0, 0.0]]),
+        ):
+            for collection in (kid, other.id, 'file-' + fid):
+                await vectors.insert(
+                    collection,
+                    [dict(id=str(uuid.uuid4()), text='previous', metadata={'file_id': fid}, vector=[0.0, 1.0])],
+                )
+            self.assertTrue(await jobs.run_one(app))
+            states = [(await vectors.query(c, {'file_id': fid})).documents[0] for c in (kid, other.id)]
+            self.assertCountEqual(states, [['previous'], ['replacement']])
+            self.assertTrue(await jobs.run_one(app))
+            for collection in (kid, other.id, 'file-' + fid):
+                result = await vectors.search(collection, [[1.0, 0.0]], limit=1)
+                self.assertEqual(result.documents, [['replacement']])
+            self.assertFalse(await jobs.run_one(app))
 
 
 if __name__ == '__main__':

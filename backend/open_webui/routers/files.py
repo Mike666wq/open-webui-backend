@@ -50,10 +50,9 @@ from open_webui.models.files import (
 from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import Users
-from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.audio import transcribe
 from open_webui.routers.knowledge import check_knowledge_upload_limits
-from open_webui.routers.retrieval import ProcessFileForm, index_file, process_file
+from open_webui.routers.retrieval import ProcessFileForm, ReplaceLinkedFileForm, index_file, process_file
 from open_webui.storage.provider import Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.misc import strict_match_mime_type
@@ -895,19 +894,12 @@ async def update_file_data_content_by_id(
         failed_collections = []
         for knowledge in knowledges:
             try:
-                old_vectors = await ASYNC_VECTOR_DB_CLIENT.query(collection_name=knowledge.id, filter={'file_id': id})
-                old_vector_ids = old_vectors.ids[0] if old_vectors and old_vectors.ids else []
-
-                # Re-add from the now-updated file-{file_id} collection before
-                # removing old vectors, so a failed reindex keeps the KB usable.
                 await process_file(
                     request,
-                    ProcessFileForm(file_id=id, collection_name=knowledge.id),
+                    ReplaceLinkedFileForm(file_id=id, collection_name=knowledge.id),
                     user=user,
                     db=db,
                 )
-                if old_vector_ids:
-                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, ids=old_vector_ids)
             except Exception as e:
                 log.warning(f'Failed to update knowledge {knowledge.id} after content change for file {id}: {e}')
                 failed_collections.append(knowledge.id)

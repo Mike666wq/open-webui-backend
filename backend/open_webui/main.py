@@ -576,9 +576,11 @@ async def lifespan(app: FastAPI):
     #     external service, and drops abandoned previews;
     #   * call_retention_worker expires stored provider-call receipts.
     from open_webui.models.provider_calls import call_retention_worker
+    from open_webui.utils.index_jobs import worker as index_worker
     from open_webui.utils.recordings import recording_worker
     from open_webui.utils.resource_service import resource_worker
 
+    app.state.index_worker = asyncio.create_task(index_worker(app))
     app.state.recording_worker = asyncio.create_task(recording_worker(app))
     app.state.resource_worker = asyncio.create_task(resource_worker())
     app.state.provider_call_retention = asyncio.create_task(call_retention_worker())
@@ -622,7 +624,7 @@ async def lifespan(app: FastAPI):
     if hasattr(app.state, 'prefetch_tool_servers'):
         app.state.prefetch_tool_servers.cancel()
 
-    for name in ('recording_worker', 'resource_worker', 'provider_call_retention'):
+    for name in ('index_worker', 'recording_worker', 'resource_worker', 'provider_call_retention'):
         worker = getattr(app.state, name, None)
         if worker is not None:
             worker.cancel()

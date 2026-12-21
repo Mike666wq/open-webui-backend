@@ -127,6 +127,58 @@ def blocked_links(collection_name):
                 ResourceEntry.type == 'knowledge_file', ResourceEntry.state.in_(BLOCKED))).all())
 
 
+def published(result, collection, blocked):
+    """Hide staged and retired generations for both sync and async readers."""
+    from open_webui.internal.db import SessionLocal
+    from open_webui.models.index_jobs import Generation
+
+    if not result or not result.ids or not result.metadatas:
+        return filter_result(result, blocked)
+    fids = list({m['file_id'] for batch in result.metadatas for m in batch if m and m.get('file_id')})
+    active = {}
+    with SessionLocal() as db:
+        for start in range(0, len(fids), 500):
+            active.update(
+                db.execute(
+                    select(Generation.file_id, Generation.token).where(
+                        Generation.collection == collection, Generation.file_id.in_(fids[start : start + 500])
+                    )
+                ).all()
+            )
+    hidden = set(blocked)
+    for ids, batch in zip(result.ids, result.metadatas):
+        for identity, meta in zip(ids, batch):
+            meta = meta or {}
+            if (
+                meta.get('index_generation') != active.get(meta.get('file_id'))
+                or meta.get('index_collection', collection) != collection
+            ):
+                hidden.add(identity)
+    return filter_result(result, hidden)
+
+
+def visible_page(fetch, collection, blocked, limit):
+    # Hidden rows can occupy the entire top-k while a replacement is being staged.
+    size = limit
+    retried = False
+    while True:
+        raw = fetch(size)
+        result = published(raw, collection, blocked)
+        if not retried and raw and result and raw.ids and result.ids and any(raw.ids) and not any(result.ids):
+            # A commit may have landed between fetching old vectors and reading the active pointer.
+            retried = True
+            continue
+        if not limit or not raw or not raw.ids or not result:
+            return result
+        if not any(len(batch) >= size and len(visible) < limit for batch, visible in zip(raw.ids, result.ids)):
+            for field in ('ids', 'documents', 'metadatas', 'distances'):
+                batches = getattr(result, field, None)
+                if batches is not None:
+                    setattr(result, field, [batch[:limit] for batch in batches])
+            return result
+        size *= 2
+
+
 class ResourceVectorGuard(VectorDBBase):
     def __init__(self, wrapped):
         self.wrapped = wrapped
@@ -156,24 +208,54 @@ class ResourceVectorGuard(VectorDBBase):
         self._require_visible(collection_name)
         return self.wrapped.upsert(collection_name, items)
 
+    def verify_staged(self, collection, fid, token, expected):
+        """Check completeness without exposing unpublished content to any reader."""
+        blocked = self._require_visible(collection)
+        if fid in blocked:
+            return False
+        result = self.wrapped.query(collection, {'index_generation': token})
+        if not result or not result.ids or not result.metadatas:
+            return False
+        actual = {
+            identity
+            for ids, batch in zip(result.ids, result.metadatas)
+            for identity, meta in zip(ids, batch)
+            if meta
+            and meta.get('file_id') == fid
+            and meta.get('index_collection') == collection
+            and meta.get('index_generation') == token
+        }
+        return expected == actual
+
     def search(self, collection_name, vectors, filter=None, limit=10):
         blocked = self._require_visible(collection_name)
-        return filter_result(self.wrapped.search(collection_name, vectors, filter, limit), blocked)
+        return visible_page(
+            lambda n: self.wrapped.search(collection_name, vectors, filter, n), collection_name, blocked, limit
+        )
 
     def hybrid_search(self, collection_name, query, vectors, filter=None, limit=10, hybrid_bm25_weight=0.5):
         blocked = self._require_visible(collection_name)
-        result = self.wrapped.hybrid_search(
-            collection_name, query, vectors, filter, limit, hybrid_bm25_weight,
+        return visible_page(
+            lambda n: self.wrapped.hybrid_search(
+                collection_name,
+                query,
+                vectors,
+                filter,
+                n,
+                hybrid_bm25_weight,
+            ),
+            collection_name,
+            blocked,
+            limit,
         )
-        return filter_result(result, blocked)
 
     def query(self, collection_name, filter, limit=None):
         blocked = self._require_visible(collection_name)
-        return filter_result(self.wrapped.query(collection_name, filter, limit), blocked)
+        return visible_page(lambda n: self.wrapped.query(collection_name, filter, n), collection_name, blocked, limit)
 
     def get(self, collection_name):
         blocked = self._require_visible(collection_name)
-        return filter_result(self.wrapped.get(collection_name), blocked)
+        return visible_page(lambda _: self.wrapped.get(collection_name), collection_name, blocked, None)
 
     def delete(self, collection_name, ids=None, filter=None):
         self._require_visible(collection_name)
@@ -181,6 +263,7 @@ class ResourceVectorGuard(VectorDBBase):
 
     def reset(self):
         from open_webui.utils.resource_visibility import maintenance
+
         if not maintenance.get():
             raise HTTPException(409, 'Use resource cleanup tasks; vector reset bypasses retention')
         return self.wrapped.reset()

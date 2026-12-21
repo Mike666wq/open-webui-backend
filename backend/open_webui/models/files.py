@@ -101,6 +101,7 @@ class FileModelResponse(BaseModel):
 
 
 class FileMetadataResponse(BaseModel):
+    index_state: str = 'unknown'
     id: str
     hash: str | None = None
     meta: dict | None = None

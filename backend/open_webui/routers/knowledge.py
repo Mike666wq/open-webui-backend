@@ -46,7 +46,6 @@ from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.retrieval import (
     BatchProcessFilesForm,
     ProcessFileForm,
-    index_file,
     process_file,
     process_files_batch,
     trusted_knowledge_import,
@@ -371,94 +370,17 @@ async def reindex_knowledge_files(
         )
 
     knowledge_bases = await Knowledges.get_knowledge_bases(db=db)
-    knowledge_base_files = [
-        (knowledge_base, await Knowledges.get_files_by_id(knowledge_base.id, db=db))
-        for knowledge_base in knowledge_bases
-    ]
-    total_files = sum(len(files) for _, files in knowledge_base_files)
-    processed_files = 0
-    failed_files = []
-    extracted_file_ids = set()
-    start_time = time.monotonic()
+    from open_webui.utils.index_jobs import submit, wait_for_job
 
-    log.info('Starting reindexing for %s knowledge bases (%s files)', len(knowledge_bases), total_files)
-
-    for kb_idx, (knowledge_base, files) in enumerate(knowledge_base_files, start=1):
-        try:
-            try:
-                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=knowledge_base.id):
-                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=knowledge_base.id)
-            except Exception as e:
-                log.error(f'Error deleting collection {knowledge_base.id}: {str(e)}')
-                continue  # Skip, don't raise
-
-            for file in files:
-                processed_files += 1
-                eta = ''
-                if processed_files > 1:
-                    elapsed = time.monotonic() - start_time
-                    remaining_files = total_files - processed_files + 1
-                    eta = f', ETA: {round(elapsed / (processed_files - 1) * remaining_files)}s'
-
-                log.info(
-                    'Reindexing knowledge base %s/%s file %s/%s%s: %s',
-                    kb_idx,
-                    len(knowledge_bases),
-                    processed_files,
-                    total_files,
-                    eta,
-                    file.filename,
-                )
-
-                try:
-                    if file.id not in extracted_file_ids:
-                        extracted_file_ids.add(file.id)
-                        file_collection = f'file-{file.id}'
-                        if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
-                            await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
-
-                        # PDF page numbers only come from extraction; media keeps its stored content.
-                        if file.path and not await is_media_content_type(file.meta.get('content_type')):
-                            try:
-                                await index_file(request, ProcessFileForm(file_id=file.id), user, db)
-                            except Exception as e:
-                                log.warning(
-                                    'Error re-extracting file %s (ID: %s), using stored content: %s',
-                                    file.filename,
-                                    file.id,
-                                    e,
-                                )
-                                from open_webui.utils.document_library import is_document_managed
-
-                                if not await is_document_managed(file.id, db=db):
-                                    await Files.update_file_data_by_id(
-                                        file.id, {'content': file.data.get('content')}, db=db
-                                    )
-                                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
-                                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
-
-                    await process_file(
-                        request,
-                        ProcessFileForm(file_id=file.id, collection_name=knowledge_base.id),
-                        user=user,
-                        db=db,
-                    )
-                except Exception as e:
-                    log.error(f'Error processing file {file.filename} (ID: {file.id}): {str(e)}')
-                    failed_files.append({'file_id': file.id, 'error': str(e)})
-                    continue
-
-        except Exception as e:
-            log.error(f'Error processing knowledge base {knowledge_base.id}: {str(e)}')
-            # Don't raise, just continue
+    for kb in knowledge_bases:
+        if (kb.meta or {}).get('source') == 'external':
             continue
-
-    if failed_files:
-        log.warning(f'Failed to process {len(failed_files)} files')
-        for failed in failed_files:
-            log.warning(f'File ID: {failed["file_id"]}, Error: {failed["error"]}')
-
-    log.info('Reindexing completed in %ss.', round(time.monotonic() - start_time))
+        try:
+            job = await submit(db, user, kb.id, None)
+            await wait_for_job(job['job_id'])
+        except HTTPException:
+            await db.rollback()
+            log.warning('Knowledge reindex failed')
     await publish_event(
         request,
         EVENTS.KNOWLEDGE_REINDEXED,
@@ -1704,22 +1626,10 @@ async def update_file_from_knowledge_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    # Remove content from the vector database
-    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': form_data.file_id})
+    from open_webui.utils.index_jobs import submit, wait_for_job
 
-    # Add content to the vector database
-    try:
-        await process_file(
-            request,
-            ProcessFileForm(file_id=form_data.file_id, collection_name=id),
-            user=user,
-            db=db,
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
+    job = await submit(db, user, id, [form_data.file_id])
+    await wait_for_job(job['job_id'])
 
     if knowledge:
         response = KnowledgeFilesResponse(
