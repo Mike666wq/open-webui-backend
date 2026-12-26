@@ -6,6 +6,7 @@ full deployments without modifying any existing MCP-facing API contracts.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -204,7 +205,10 @@ async def get_workbench_overview(
     services_status: dict[str, Any] | None = None
     if user.role == 'admin':
         try:
-            services_status = await service_dispatch.get_dispatch_status()
+            # The optional health badges should not delay the reading list during a service outage.
+            services_status = await asyncio.wait_for(service_dispatch.get_dispatch_status(), timeout=1.5)
+        except asyncio.TimeoutError:
+            log.debug('Omitting slow service status from workbench overview')
         except Exception as exc:  # pragma: no cover - defensive status degradation
             log.warning('Workbench overview failed to load service status: %s', exc)
             services_status = None

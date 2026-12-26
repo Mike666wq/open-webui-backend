@@ -16,6 +16,7 @@ from open_webui.models.chats import ChatForm, ChatResponse, Chats
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.notes import (
+    NOTE_PREVIEW_LENGTH,
     NoteForm,
     NoteListResponse,
     NoteModel,
@@ -83,7 +84,7 @@ async def _user_note_write_access(note, user: UserModel, db: AsyncSession) -> bo
     return bool(has_public_write_access_grant(getattr(note, 'access_grants', None) or []))
 
 
-def _truncate_note_data(data: Optional[dict], max_length: int = 1000, query: str = '') -> Optional[dict]:
+def _truncate_note_data(data: Optional[dict], max_length: int = NOTE_PREVIEW_LENGTH, query: str = '') -> Optional[dict]:
     if not data:
         return data
     page = matching_page(data, query)
@@ -129,10 +130,19 @@ class NoteItemResponse(BaseModel):
     write_access: Optional[bool] = False
 
 
-@router.get('/', response_model=list[NoteItemResponse])
+class CompactNoteItemResponse(BaseModel):
+    id: str
+    title: str
+    updated_at: int
+    is_pinned: bool
+    data: dict[str, dict[str, str]]
+
+
+@router.get('/', response_model=list[NoteItemResponse] | list[CompactNoteItemResponse])
 async def get_notes(
     request: Request,
     page: Optional[int] = None,
+    compact: bool = False,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -143,6 +153,9 @@ async def get_notes(
     if page is not None:
         limit = 60
         skip = (page - 1) * limit
+
+    if compact:
+        return await Notes.get_compact_notes_by_user_id(user.id, skip=skip, limit=limit, db=db)
 
     notes = await Notes.get_notes_by_user_id(user.id, 'read', skip=skip, limit=limit, db=db)
     if not notes:
