@@ -25,6 +25,7 @@ from sqlalchemy import (
     Index,
     Text,
     and_,
+    case,
     cast,
     delete,
     func,
@@ -532,6 +533,39 @@ class NoteListResponse(BaseModel):
     total: int
 
 
+NOTE_PREVIEW_LENGTH = 1000
+
+
+def _compact_preview_columns(dialect: str):
+    # The top-level Markdown of a multi-page note includes every page and its headings.
+    if dialect not in ('sqlite', 'postgresql'):
+        return None, Note.data
+
+    def json_type(*path):
+        if dialect == 'sqlite':
+            return func.json_type(Note.data, '$.' + '.'.join(path) if path else '$')
+        return func.json_typeof(Note.data[path] if path else Note.data)
+
+    text_type = 'text' if dialect == 'sqlite' else 'string'
+    first_is_main = Note.data['pages', 0, 'id'].as_string() == 'main'
+    legacy = and_(
+        json_type() == 'object',
+        json_type('pages').is_(None),
+        or_(json_type('content', 'md') == text_type, json_type('content', 'md').is_(None)),
+    )
+    # Noncanonical order, attachment migration and malformed legacy Markdown need normalization.
+    fast = and_(
+        Note.data['files'].as_string().is_(None),
+        Note.data['pages', 0, 'files'].as_string().is_(None),
+        or_(first_is_main, legacy),
+    )
+    md = case(
+        (first_is_main, Note.data['pages', 0, 'content', 'md'].as_string()),
+        else_=Note.data['content', 'md'].as_string(),
+    )
+    return func.substr(md, 1, NOTE_PREVIEW_LENGTH), case((fast, None), else_=Note.data)
+
+
 class NoteTable:
     async def _get_access_grants(self, note_id: str, db: Optional[AsyncSession] = None) -> list[AccessGrantModel]:
         return await AccessGrants.get_grants_by_resource('note', note_id, db=db)
@@ -734,6 +768,41 @@ class NoteTable:
 
             return NoteListResponse(items=notes, total=total)
 
+    async def _user_notes_query(self, db, stmt, user_id, permission, skip, limit):
+        groups = await Groups.get_groups_by_member_id(user_id, db=db, include_inherited=True)
+        stmt = self._has_permission(db, stmt, {'user_id': user_id, 'group_ids': [g.id for g in groups]}, permission)
+        stmt = stmt.order_by(Note.updated_at.desc())
+        if skip is not None:
+            stmt = stmt.offset(skip)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return stmt
+
+    async def get_compact_notes_by_user_id(self, user_id: str, skip: int | None, limit: int | None, db: AsyncSession):
+        preview, fallback = _compact_preview_columns(db.get_bind().dialect.name)
+        pinned = select(PinnedNote.id).filter_by(user_id=user_id, note_id=Note.id).exists()
+        # Missing owners are skipped *after* pagination, just as in the full list.
+        owner_exists = select(User.id).where(User.id == Note.user_id).exists()
+        stmt = select(Note.id, Note.title, Note.updated_at, pinned, owner_exists, preview, fallback)
+        stmt = await self._user_notes_query(db, stmt, user_id, 'read', skip, limit)
+        items = []
+        for note_id, title, updated_at, is_pinned, has_owner, md, data in await db.execute(stmt):
+            if not has_owner:
+                continue
+            if data is not None:
+                main = normalize_pages(sanitize_note_data(data), title)['pages'][0]
+                md = (main['content'].get('md') or '')[:NOTE_PREVIEW_LENGTH]
+            items.append(
+                {
+                    'id': note_id,
+                    'title': title,
+                    'updated_at': updated_at,
+                    'is_pinned': is_pinned,
+                    'data': {'content': {'md': md or ''}},
+                }
+            )
+        return items
+
     async def get_notes_by_user_id(
         self,
         user_id: str,
@@ -743,16 +812,7 @@ class NoteTable:
         db: Optional[AsyncSession] = None,
     ) -> list[NoteModel]:
         async with get_async_db_context(db) as db:
-            user_groups = await Groups.get_groups_by_member_id(user_id, db=db, include_inherited=True)
-            user_group_ids = [group.id for group in user_groups]
-
-            stmt = select(Note).order_by(Note.updated_at.desc())
-            stmt = self._has_permission(db, stmt, {'user_id': user_id, 'group_ids': user_group_ids}, permission)
-
-            if skip is not None:
-                stmt = stmt.offset(skip)
-            if limit is not None:
-                stmt = stmt.limit(limit)
+            stmt = await self._user_notes_query(db, select(Note), user_id, permission, skip, limit)
 
             result = await db.execute(stmt)
             notes = result.scalars().all()
